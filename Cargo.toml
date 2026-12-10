@@ -1,6 +1,6 @@
 [package]
 name = "scarlett"
-version = "0.2.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Durable workflow engine for Laravel for Rust: staged steps, rescue nodes, runtime children, failure hooks, leases and recovery on plain queue jobs."

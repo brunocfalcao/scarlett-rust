@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.0 - 2026-12-10
+
+First stable release of Scarlett for Rust, at full functional parity with PHP Scarlett v2.4.2 across PostgreSQL, MySQL/MariaDB, and SQLite.
+
+### Improvements
+
+- `[IMPROVED]` Promote crate to stable `1.0.0` with locked multi-database schema, hardened engine lifecycle, full documentation, and 602 passing tests across PostgreSQL, MySQL/MariaDB, SQLite, and Redis.
+
 ## 0.2.0 - 2026-12-10
 
 Multi-database support (PostgreSQL, MySQL/MariaDB, SQLite), parity hardening with PHP Scarlett v2.4.2, cross-platform Windows support, and package documentation.

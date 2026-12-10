@@ -1,6 +1,6 @@
 # Parity with PHP Scarlett
 
-This file records how `scarlett` (Rust, version 0.2.0) maps to the PHP package `brunocfalcao/scarlett` (v2.4.2), what is different, and how every PHP test maps to a Rust test.
+This file records how `scarlett` (Rust, version 1.0.0) maps to the PHP package `brunocfalcao/scarlett` (v2.4.2), what is different, and how every PHP test maps to a Rust test.
 
 ## Summary
 

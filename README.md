@@ -25,16 +25,16 @@ The crate is not published yet. Depend on it by path or by git. PostgreSQL is en
 ```toml
 [dependencies]
 # PostgreSQL (default)
-scarlett = { git = "https://github.com/brunocfalcao/scarlett-rust" }
+scarlett = { git = "https://github.com/brunocfalcao/scarlett-rust", tag = "v1.0.0" }
 
 # MySQL / MariaDB only
-# scarlett = { git = "https://github.com/brunocfalcao/scarlett-rust", default-features = false, features = ["mysql"] }
+# scarlett = { git = "https://github.com/brunocfalcao/scarlett-rust", tag = "v1.0.0", default-features = false, features = ["mysql"] }
 
 # SQLite only
-# scarlett = { git = "https://github.com/brunocfalcao/scarlett-rust", default-features = false, features = ["sqlite"] }
+# scarlett = { git = "https://github.com/brunocfalcao/scarlett-rust", tag = "v1.0.0", default-features = false, features = ["sqlite"] }
 
 # All three engines
-# scarlett = { git = "https://github.com/brunocfalcao/scarlett-rust", features = ["postgres", "mysql", "sqlite"] }
+# scarlett = { git = "https://github.com/brunocfalcao/scarlett-rust", tag = "v1.0.0", features = ["postgres", "mysql", "sqlite"] }
 ```
 
 ## Define a step

@@ -7,16 +7,16 @@ Scarlett for Rust supports **PostgreSQL**, **MySQL / MariaDB**, and **SQLite** t
 ```toml
 [dependencies]
 # Default: PostgreSQL only
-scarlett = { git = "https://github.com/brunocfalcao/scarlett-rust" }
+scarlett = { git = "https://github.com/brunocfalcao/scarlett-rust", tag = "v1.0.0" }
 
 # MySQL / MariaDB only
-scarlett = { git = "https://github.com/brunocfalcao/scarlett-rust", default-features = false, features = ["mysql"] }
+scarlett = { git = "https://github.com/brunocfalcao/scarlett-rust", tag = "v1.0.0", default-features = false, features = ["mysql"] }
 
 # SQLite only
-scarlett = { git = "https://github.com/brunocfalcao/scarlett-rust", default-features = false, features = ["sqlite"] }
+scarlett = { git = "https://github.com/brunocfalcao/scarlett-rust", tag = "v1.0.0", default-features = false, features = ["sqlite"] }
 
 # All database engines enabled together
-scarlett = { git = "https://github.com/brunocfalcao/scarlett-rust", features = ["postgres", "mysql", "sqlite"] }
+scarlett = { git = "https://github.com/brunocfalcao/scarlett-rust", tag = "v1.0.0", features = ["postgres", "mysql", "sqlite"] }
 ```
 
 | Feature | Forwarded `laravel-rust` feature | Default |
