@@ -3,7 +3,8 @@ use std::process::Command;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use laravel::db;
+use laravel::db::sqlx::Connection as _;
+use laravel::db::{self, sqlx};
 use laravel::foundation::ApplicationBuilder;
 use laravel::process::Process;
 use laravel::testing::prelude::*;
@@ -20,15 +21,24 @@ pub static SERVER: LazyLock<String> = LazyLock::new(|| {
     server.to_owned()
 });
 
-fn tool(name: &str, arguments: &[String]) -> bool {
-    [name.to_owned(), format!("/opt/homebrew/bin/{name}")]
-        .iter()
-        .any(|binary| {
-            Command::new(binary)
-                .args(arguments)
-                .output()
-                .is_ok_and(|output| output.status.success())
+fn pg_admin<T: Send + 'static>(
+    work: impl FnOnce(sqlx::PgConnection) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>> + Send + 'static,
+) -> T {
+    let url = format!("{}/postgres", *SERVER);
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("admin tokio runtime");
+        runtime.block_on(async move {
+            let connection = sqlx::PgConnection::connect(&url)
+                .await
+                .unwrap_or_else(|error| panic!("unable to connect to {url}: {error}"));
+            work(connection).await
         })
+    })
+    .join()
+    .expect("admin database thread panicked")
 }
 
 /// Creates a database of the host suite. Only names of this crate's own databases are accepted.
@@ -37,10 +47,14 @@ pub fn create_database(name: &str) -> String {
         name.starts_with("scarlett_rust_"),
         "Refusing to create a database outside the Scarlett test suite."
     );
-    tool(
-        "createdb",
-        &[format!("--maintenance-db={}/postgres", *SERVER), name.to_owned()],
-    );
+    let db_name = name.to_owned();
+    pg_admin(move |mut conn| {
+        Box::pin(async move {
+            let _ = sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db_name}")))
+                .execute(&mut conn)
+                .await;
+        })
+    });
 
     format!("{}/{name}", *SERVER)
 }
@@ -50,15 +64,16 @@ pub fn drop_database(name: &str) {
         name.starts_with("scarlett_rust_"),
         "Refusing to drop a database outside the Scarlett test suite."
     );
-    tool(
-        "dropdb",
-        &[
-            format!("--maintenance-db={}/postgres", *SERVER),
-            "--force".to_owned(),
-            "--if-exists".to_owned(),
-            name.to_owned(),
-        ],
-    );
+    let db_name = name.to_owned();
+    pg_admin(move |mut conn| {
+        Box::pin(async move {
+            let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP DATABASE IF EXISTS {db_name} WITH (FORCE)"
+            )))
+            .execute(&mut conn)
+            .await;
+        })
+    });
 }
 
 static DATABASE_URL: LazyLock<String> = LazyLock::new(|| create_database("scarlett_rust_host"));
@@ -139,20 +154,17 @@ pub static HOST_BINARY: LazyLock<PathBuf> = LazyLock::new(|| {
             "--message-format=json",
         ])
         .current_dir(env!("CARGO_MANIFEST_DIR"));
-    // The variables cargo sets for a running test would make this build differ from the one cargo
-    // itself did, and each would then rebuild the other's work.
-    build.env_clear();
-    for name in [
-        "PATH",
-        "HOME",
-        "USER",
-        "TMPDIR",
-        "CARGO_HOME",
-        "RUSTUP_HOME",
-        "RUSTUP_TOOLCHAIN",
-    ] {
-        if let Ok(value) = std::env::var(name) {
-            build.env(name, value);
+    // Remove the per-crate variables cargo sets for a running test so this build reuses the same
+    // fingerprint as a normal `cargo build`, while keeping OS/linker environment intact on Windows.
+    for (name, _) in std::env::vars() {
+        if name.starts_with("CARGO_PKG_")
+            || name.starts_with("CARGO_MANIFEST_")
+            || name.starts_with("CARGO_CRATE_")
+            || name.starts_with("CARGO_BIN_")
+            || name == "CARGO_PRIMARY_PACKAGE"
+            || name == "OUT_DIR"
+        {
+            build.env_remove(&name);
         }
     }
     if !cfg!(debug_assertions) {
@@ -188,45 +200,31 @@ pub fn unique(prefix: &str) -> String {
 
 /// How many databases have a name starting with `prefix`.
 pub fn databases_like(prefix: &str) -> i64 {
-    let listed = [String::from("psql"), String::from("/opt/homebrew/bin/psql")]
-        .iter()
-        .find_map(|binary| {
-            Command::new(binary)
-                .args([
-                    format!("{}/postgres", *SERVER),
-                    "-Atc".to_owned(),
-                    format!(
-                        "SELECT count(*) FROM pg_database WHERE left(datname, {}) = '{prefix}'",
-                        prefix.len()
-                    ),
-                ])
-                .output()
-                .ok()
-                .filter(|output| output.status.success())
-        });
-
-    String::from_utf8_lossy(&listed.expect("psql must be available").stdout)
-        .trim()
-        .parse()
-        .expect("psql must print a count")
+    let prefix = prefix.to_owned();
+    pg_admin(move |mut conn| {
+        Box::pin(async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_database WHERE left(datname, $1) = $2")
+                .bind(i32::try_from(prefix.len()).unwrap_or(0))
+                .bind(&prefix)
+                .fetch_one(&mut conn)
+                .await
+                .expect("count databases matching prefix")
+        })
+    })
 }
 
 pub fn database_exists(name: &str) -> bool {
-    let listed = [String::from("psql"), String::from("/opt/homebrew/bin/psql")]
-        .iter()
-        .find_map(|binary| {
-            Command::new(binary)
-                .args([
-                    format!("{}/postgres", *SERVER),
-                    "-Atc".to_owned(),
-                    format!("SELECT count(*) FROM pg_database WHERE datname = '{name}'"),
-                ])
-                .output()
-                .ok()
-                .filter(|output| output.status.success())
-        });
-
-    String::from_utf8_lossy(&listed.expect("psql must be available").stdout).trim() == "1"
+    let name = name.to_owned();
+    pg_admin(move |mut conn| {
+        Box::pin(async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_database WHERE datname = $1")
+                .bind(&name)
+                .fetch_one(&mut conn)
+                .await
+                .expect("check database exists")
+                == 1
+        })
+    })
 }
 
 /// An application on a database of its own, with the database queue real workers read.

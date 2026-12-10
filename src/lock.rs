@@ -5,8 +5,11 @@
 //! Scarlett's own table, where taking, taking back and taking over an expired lock is one statement.
 
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 
-use laravel::db;
+use futures_util::FutureExt;
+use laravel::db::{self, Driver, col, values};
+use laravel::time::Timestamp;
 
 use crate::clock;
 use crate::definition::MAX_KEY_LENGTH;
@@ -35,15 +38,21 @@ impl StepLock {
 
         let now = clock::now();
         let expires_at = clock::after(now, seconds.max(1));
-        let taken = db::query!(
-            "INSERT INTO scarlett_step_locks (name, owner, expires_at) VALUES ({name}, {owner}, {expires_at})
-             ON CONFLICT (name) DO UPDATE SET owner = EXCLUDED.owner, expires_at = EXCLUDED.expires_at
-             WHERE scarlett_step_locks.owner = EXCLUDED.owner OR scarlett_step_locks.expires_at <= {now}"
-        )
-        .update()
-        .await?;
+        let taken = match db::default_connection()?.driver() {
+            Driver::Postgres | Driver::Sqlite => {
+                db::query!(
+                    "INSERT INTO scarlett_step_locks (name, owner, expires_at) VALUES ({name}, {owner}, {expires_at})
+                     ON CONFLICT (name) DO UPDATE SET owner = EXCLUDED.owner, expires_at = EXCLUDED.expires_at
+                     WHERE scarlett_step_locks.owner = EXCLUDED.owner OR scarlett_step_locks.expires_at <= {now}"
+                )
+                .update()
+                .await?
+                    > 0
+            }
+            Driver::MySql | Driver::MariaDb => acquire_locked(name, owner, now, expires_at).await?,
+        };
 
-        Ok((taken > 0).then(|| Self {
+        Ok(taken.then(|| Self {
             name: name.to_owned(),
             owner: owner.to_owned(),
         }))
@@ -127,11 +136,62 @@ where
         };
     };
 
-    let outcome = work().await;
+    let outcome = AssertUnwindSafe(work()).catch_unwind().await;
     let released = lock.release().await;
 
-    let value = outcome?;
-    released?;
+    match outcome {
+        Ok(result) => {
+            let value = result?;
+            released?;
 
-    Ok(value)
+            Ok(value)
+        }
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+async fn acquire_locked(name: &str, owner: &str, now: Timestamp, expires_at: Timestamp) -> laravel::Result<bool> {
+    let name = name.to_owned();
+    let owner = owner.to_owned();
+
+    db::transaction_with_attempts(5, async move |_tx| {
+        for _ in 0..3 {
+            // Lock an existing row directly with `FOR UPDATE` before falling back to `insert_or_ignore`
+            // so MySQL/MariaDB InnoDB never encounters S-to-X lock-upgrade deadlocks on contended locks.
+            let existing: Option<(String, Timestamp)> = db::table("scarlett_step_locks")
+                .select(["owner", "expires_at"])
+                .filter(col("name").eq(name.as_str()))
+                .lock_for_update()
+                .first()
+                .await?;
+
+            if let Some((held_by, held_until)) = existing {
+                if held_by == owner || held_until <= now {
+                    db::query!(
+                        "UPDATE scarlett_step_locks SET owner = {owner}, expires_at = {expires_at} WHERE name = {name}"
+                    )
+                    .update()
+                    .await?;
+
+                    return Ok(true);
+                }
+
+                return Ok(false);
+            }
+
+            let inserted = db::table("scarlett_step_locks")
+                .insert_or_ignore(values! {
+                    name: name.as_str(),
+                    owner: owner.as_str(),
+                    expires_at: expires_at,
+                })
+                .await?;
+            if inserted > 0 {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    })
+    .await
 }

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use laravel::config::database::ConnectionConfig;
 use laravel::console::{Console, command};
-use laravel::db;
+use laravel::db::{self, Driver, col};
 use laravel::process::{Process, ProcessResult, RunningProcess};
 use laravel::str::Uuid;
 use laravel::time::ToSpan;
@@ -187,8 +187,20 @@ pub fn worker_environment(database_url: &str, queue: &str, busy_timeout_ms: i64)
 fn host(program: &Path, arguments: &[String], environment: &BTreeMap<String, String>) -> Process {
     let mut command = vec![program.to_string_lossy().into_owned()];
     command.extend(arguments.iter().cloned());
-    let mut process = Process::new(command).without_inheriting_env().envs(environment.clone());
-    for name in ["PATH", "TMPDIR"] {
+    let mut process = Process::new(command)
+        .without_inheriting_env()
+        .envs(environment.clone())
+        .env("SCARLETT_STRESS_PARENT_PID", std::process::id().to_string());
+    for name in [
+        "PATH",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "SYSTEMROOT",
+        "COMSPEC",
+        "USERPROFILE",
+        "PATHEXT",
+    ] {
         if let Ok(value) = std::env::var(name) {
             process = process.env(name, value);
         }
@@ -221,10 +233,12 @@ async fn administer(sql: String) -> laravel::Result<()> {
 pub struct Disposable {
     pub name: String,
     pub url: String,
+    pub driver: Driver,
+    sqlite_path: Option<PathBuf>,
 }
 
 impl Disposable {
-    pub async fn create(prefix: &str) -> laravel::Result<Self> {
+    pub async fn create(prefix: &str, busy_timeout_ms: i64) -> laravel::Result<Self> {
         if !prefix.starts_with("scarlett_rust_")
             || !prefix
                 .chars()
@@ -234,20 +248,81 @@ impl Disposable {
                 "Refusing to create a stress database outside the Scarlett test suite.",
             ));
         }
+        let driver = db::default_connection()?.driver();
         let unique = laravel::str::uuid().simple().to_string();
         let name = format!("{prefix}{}", &unique[..12]);
-        let url = format!("{}/{name}", server()?);
-        administer(format!("CREATE DATABASE {name}"))
-            .await
-            .map_err(|error| laravel::Error::msg(format!("Unable to create the isolated stress database: {error}")))?;
-        db::manager().add_connection(name.clone(), ConnectionConfig::new(url.clone()));
 
-        Ok(Self { name, url })
+        match driver {
+            Driver::Postgres => {
+                let url = format!("{}/{name}", server()?);
+                administer(format!("CREATE DATABASE {name}")).await.map_err(|error| {
+                    laravel::Error::msg(format!("Unable to create the isolated stress database: {error}"))
+                })?;
+                db::manager().add_connection(name.clone(), ConnectionConfig::new(url.clone()));
+
+                Ok(Self {
+                    name,
+                    url,
+                    driver,
+                    sqlite_path: None,
+                })
+            }
+            Driver::MySql | Driver::MariaDb => {
+                let url = format!("{}/{name}", server()?);
+                administer(format!("CREATE DATABASE `{name}`")).await.map_err(|error| {
+                    laravel::Error::msg(format!("Unable to create the isolated stress database: {error}"))
+                })?;
+                db::manager().add_connection(name.clone(), ConnectionConfig::new(url.clone()));
+
+                Ok(Self {
+                    name,
+                    url,
+                    driver,
+                    sqlite_path: None,
+                })
+            }
+            Driver::Sqlite => {
+                let path = std::env::temp_dir().join(format!("{name}.sqlite"));
+                std::fs::File::create(&path)?;
+                let url = sqlite_url(&path, busy_timeout_ms);
+                db::manager().add_connection(name.clone(), ConnectionConfig::new(url.clone()));
+
+                Ok(Self {
+                    name,
+                    url,
+                    driver,
+                    sqlite_path: Some(path),
+                })
+            }
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self.driver {
+            Driver::Postgres => "isolated PostgreSQL",
+            Driver::MySql => "isolated MySQL",
+            Driver::MariaDb => "isolated MariaDB",
+            Driver::Sqlite => "isolated SQLite WAL",
+        }
     }
 
     pub async fn remove(&self) {
         db::manager().remove_connection(&self.name);
-        let _ = administer(format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name)).await;
+        match self.driver {
+            Driver::Postgres => {
+                let _ = administer(format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name)).await;
+            }
+            Driver::MySql | Driver::MariaDb => {
+                let _ = administer(format!("DROP DATABASE IF EXISTS `{}`", self.name)).await;
+            }
+            Driver::Sqlite => {
+                if let Some(path) = &self.sqlite_path {
+                    let _ = std::fs::remove_file(path);
+                    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+                    let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+                }
+            }
+        }
     }
 }
 
@@ -259,14 +334,29 @@ pub async fn run(plan: &Plan, hooks: &Hooks) -> laravel::Result<Report> {
 /// either way, and workers still running are stopped when the run is dropped.
 pub async fn run_until(plan: &Plan, hooks: &Hooks, interrupted: impl Future<Output = ()>) -> laravel::Result<Report> {
     let started = Instant::now();
-    let database = Disposable::create(&plan.database_prefix).await?;
+    let database = Disposable::create(&plan.database_prefix, plan.timing.busy_timeout_ms).await?;
     let outcome = laravel::task::select! {
-        outcome = execute(&database, plan, hooks, started) => outcome,
+        outcome = Box::pin(execute(&database, plan, hooks, started)) => outcome,
         () = interrupted => Err(laravel::Error::msg("Stress run interrupted.")),
     };
     database.remove().await;
 
     outcome
+}
+
+fn sqlite_url(path: &Path, busy_timeout_ms: i64) -> String {
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    let query = format!("mode=rwc&journal_mode=wal&busy_timeout={busy_timeout_ms}");
+    #[cfg(windows)]
+    {
+        if let Some((drive, rest)) = normalized.split_once(':') {
+            let rest = rest.trim_start_matches('/');
+
+            return format!("sqlite:////127.0.0.1/{}$/{rest}?{query}", drive.to_ascii_lowercase());
+        }
+    }
+
+    format!("sqlite://{normalized}?{query}")
 }
 
 async fn execute(database: &Disposable, plan: &Plan, hooks: &Hooks, started: Instant) -> laravel::Result<Report> {
@@ -328,7 +418,7 @@ async fn execute(database: &Disposable, plan: &Plan, hooks: &Hooks, started: Ins
             execution_seconds: rounded(execution, 3),
             steps_per_second: rounded(steps_per_second, 2),
             controller_memory_bytes: resident_memory_bytes(),
-            database: "isolated PostgreSQL",
+            database: database.label(),
             scarlett: env!("CARGO_PKG_VERSION"),
         })
     })
@@ -342,12 +432,29 @@ fn rounded(value: f64, places: i32) -> f64 {
 }
 
 fn resident_memory_bytes() -> u64 {
-    std::process::Command::new("ps")
-        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
-        .output()
-        .ok()
-        .and_then(|listing| String::from_utf8_lossy(&listing.stdout).trim().parse::<u64>().ok())
-        .map_or(0, |kilobytes| kilobytes * 1024)
+    #[cfg(unix)]
+    {
+        std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .ok()
+            .and_then(|listing| String::from_utf8_lossy(&listing.stdout).trim().parse::<u64>().ok())
+            .map_or(0, |kilobytes| kilobytes * 1024)
+    }
+
+    #[cfg(windows)]
+    {
+        std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!("(Get-Process -Id {}).WorkingSet64", std::process::id()),
+            ])
+            .output()
+            .ok()
+            .and_then(|listing| String::from_utf8_lossy(&listing.stdout).trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    }
 }
 
 async fn seed(settings: Settings, queue: &str) -> laravel::Result<HashMap<Uuid, String>> {
@@ -393,16 +500,15 @@ pub async fn run_workers(
     let deadline = Instant::now() + Duration::from_secs(u64::try_from(timeout_seconds).unwrap_or(0));
     loop {
         assert_no_failed_jobs().await?;
-        let failed = db::query!(
-            "SELECT id::text, status FROM scarlett_workflows WHERE status IN ('failed', 'cancelled') LIMIT 1"
-        )
-        .select_one_as::<(String, String)>()
-        .await?;
+        let failed =
+            db::query!("SELECT id, status FROM scarlett_workflows WHERE status IN ('failed', 'cancelled') LIMIT 1")
+                .select_one_as::<(Uuid, String)>()
+                .await?;
         if let Some((id, status)) = failed {
             return Err(laravel::Error::msg(format!("Workflow {id} ended in {status}.")));
         }
-        let unfinished = db::query!("SELECT id::text FROM scarlett_workflows WHERE status != 'completed' LIMIT 1")
-            .select_one_as::<String>()
+        let unfinished = db::query!("SELECT id FROM scarlett_workflows WHERE status != 'completed' LIMIT 1")
+            .select_one_as::<Uuid>()
             .await?;
         if unfinished.is_none() {
             break;
@@ -429,10 +535,15 @@ pub async fn run_workers(
         } else {
             worker.wait().await?
         };
-        // A worker that had to be killed after the grace period did not end by the request.
-        let requested_termination = requested_stop
-            && result.exit_code().is_none()
-            && asked.elapsed() < Duration::from_secs(STOP_GRACE_SECONDS.unsigned_abs());
+        // On Unix a worker stopped by our SIGTERM exits with no code before the grace period; on
+        // Windows `RunningProcess::stop` terminates the child immediately with exit code 1.
+        let requested_termination = if cfg!(unix) {
+            requested_stop
+                && result.exit_code().is_none()
+                && asked.elapsed() < Duration::from_secs(STOP_GRACE_SECONDS.unsigned_abs())
+        } else {
+            requested_stop && asked.elapsed() < Duration::from_secs(STOP_GRACE_SECONDS.unsigned_abs())
+        };
         if !result.successful() && !requested_termination {
             return Err(worker_failure(&result, index, "terminated after workflow completion"));
         }
@@ -508,11 +619,11 @@ pub async fn verify_outcomes(tokens: &HashMap<Uuid, String>, settings: Settings)
         last = Some(*final_id);
 
         let ids: Vec<Uuid> = page.iter().map(|(id, _)| *id).collect();
-        let rows = db::query!(
-            "SELECT workflow_id, key, state, has_result, result FROM scarlett_steps WHERE workflow_id IN ({...ids})"
-        )
-        .select_as::<(Uuid, String, String, bool, Option<Value>)>()
-        .await?;
+        let rows: Vec<(Uuid, String, String, bool, Option<Value>)> = db::table("scarlett_steps")
+            .select(["workflow_id", "key", "state", "has_result", "result"])
+            .filter(col("workflow_id").is_in(ids))
+            .get()
+            .await?;
         type StoredStep = (String, String, bool, Option<Value>);
         let mut by_workflow: HashMap<Uuid, Vec<StoredStep>> = HashMap::new();
         for (workflow_id, key, state, has_result, result) in rows {

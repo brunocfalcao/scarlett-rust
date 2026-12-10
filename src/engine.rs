@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use laravel::db;
+use laravel::db::{self, values};
 use laravel::str::{self, Uuid};
 use serde_json::{Value, json};
 
@@ -77,7 +77,7 @@ impl Applied {
 }
 
 pub(crate) async fn start(scarlett: &Scarlett, definition: Workflow) -> laravel::Result<WorkflowRecord> {
-    scarlett.config().validate()?;
+    scarlett.validate()?;
     definition.validate(scarlett)?;
 
     let scarlett = scarlett.clone();
@@ -130,10 +130,10 @@ pub(crate) async fn mutate(scarlett: &Scarlett, step_id: Uuid, op: StepOp) -> la
         };
 
         let advances = op.advances();
-        let applied = apply(&scarlett, &workflow, &mut step, op).await?;
+        let applied = Box::pin(apply(&scarlett, &workflow, &mut step, op)).await?;
 
         if advances && applied.happened() {
-            advance(&scarlett, &mut workflow).await?;
+            Box::pin(advance(&scarlett, &mut workflow)).await?;
             delivery::after_commit(&scarlett, vec![workflow_id]).await?;
         }
 
@@ -872,17 +872,30 @@ async fn store(scarlett: &Scarlett, workflow_id: Uuid, definition: &Workflow) ->
         // One microsecond apart, so the rows read back in the order the definition lists them...
         let created_at = clock::after_micros(now, i64::try_from(position).unwrap_or(0));
 
-        db::query!(
-            "INSERT INTO scarlett_steps
-                (id, workflow_id, key, class, title, description, canonical, state, dependencies, inputs, parent_key,
-                 rescues_key, execution, not_before, priority, queue, connection, signature, created_at, updated_at)
-             VALUES
-                ({id}, {workflow_id}, {node.key}, {node.step}, {node.title}, {node.description}, {node.canonical},
-                 {pending}, {dependencies}, {inputs}, {node.parent}, {node.rescues}, {execution}, {node.not_before},
-                 {priority}, {queue}, {connection}, {signature}, {created_at}, {now})"
-        )
-        .insert()
-        .await?;
+        db::table("scarlett_steps")
+            .insert(values! {
+                id: id,
+                workflow_id: workflow_id,
+                key: node.key.as_str(),
+                class: node.step.as_str(),
+                title: node.title.as_deref(),
+                description: node.description.as_deref(),
+                canonical: node.canonical.as_deref(),
+                state: pending,
+                dependencies: dependencies,
+                inputs: inputs,
+                parent_key: node.parent.as_deref(),
+                rescues_key: node.rescues.as_deref(),
+                execution: execution,
+                not_before: node.not_before,
+                priority: priority,
+                queue: queue.as_str(),
+                connection: connection.as_deref(),
+                signature: signature,
+                created_at: created_at,
+                updated_at: now,
+            })
+            .await?;
     }
 
     Ok(())
@@ -925,10 +938,18 @@ async fn admit_children(
         return Ok(());
     };
 
+    if decision.state != Some(StepState::Completed) {
+        return Err(invalid("An acceptable result requires a successful state."));
+    }
+
     if owner.has_children().await? {
         return Err(invalid(
             "A runtime child plan cannot be combined with predefined children.",
         ));
+    }
+
+    if plan.result_from.is_none() {
+        crate::error::storable(&decision.result, "The step result")?;
     }
 
     let definition = qualified_children(scarlett, owner, plan)?;
@@ -938,7 +959,7 @@ async fn admit_children(
 
     owner.result = plan.result_from.is_none().then(|| decision.result.clone());
     owner.has_result = plan.result_from.is_none();
-    owner.completion_state = Some(decision.state.unwrap_or(StepState::Completed).as_str().to_owned());
+    owner.completion_state = Some(StepState::Completed.as_str().to_owned());
     owner.action_completed = true;
     owner.child_phase = Some(ChildPhase::Waiting);
     owner.child_result_key = plan
@@ -1086,53 +1107,140 @@ pub(crate) async fn cancel_workflow(scarlett: &Scarlett, workflow_id: Uuid) -> l
     .await
 }
 
-/// The steps a recovery pass must look at: running with an expired lease, or queued and due with a
-/// delivery that was never sent or was sent long enough ago to be presumed lost.
-async fn candidates(scarlett: &Scarlett, workflow_id: Option<Uuid>) -> laravel::Result<Vec<Uuid>> {
+const RECOVERY_BATCH_SIZE: i64 = 100;
+
+/// One page of steps a recovery pass must look at: running with an expired lease, or queued and due
+/// with a delivery that was never sent or was sent long enough ago to be presumed lost.
+async fn candidates_batch(
+    scarlett: &Scarlett,
+    workflow_id: Option<Uuid>,
+    after: Option<Uuid>,
+    limit: i64,
+) -> laravel::Result<Vec<Uuid>> {
     let now = clock::now();
     let cutoff = clock::after(now, -scarlett.config().delivery_retry_seconds);
 
-    db::query!(
-        "SELECT s.id FROM scarlett_steps s
-         JOIN scarlett_workflows w ON w.id = s.workflow_id
-         WHERE w.status = 'running'
-           AND ({workflow_id}::uuid IS NULL OR s.workflow_id = {workflow_id})
-           AND (
-                (s.state = 'running' AND s.lease_until IS NOT NULL AND s.lease_until <= {now})
-                OR (s.state = 'queued' AND s.available_at <= {now} AND EXISTS (
-                    SELECT 1 FROM scarlett_deliveries d
-                    WHERE d.step_id = s.id AND d.attempt = s.attempt
-                      AND (d.publishing_until IS NULL OR d.publishing_until <= {now})
-                      AND (d.sent_at IS NULL OR (d.sent_at <= {cutoff} AND d.available_at <= {cutoff}))
-                ))
-           )
-         ORDER BY s.id"
-    )
-    .select_as::<Uuid>()
-    .await
+    match (workflow_id, after) {
+        (Some(workflow_id), Some(after)) => {
+            db::query!(
+                "SELECT s.id FROM scarlett_steps s
+                 JOIN scarlett_workflows w ON w.id = s.workflow_id
+                 WHERE w.status = 'running' AND s.workflow_id = {workflow_id} AND s.id > {after}
+                   AND (
+                        (s.state = 'running' AND s.lease_until IS NOT NULL AND s.lease_until <= {now})
+                        OR (s.state = 'queued' AND s.available_at <= {now} AND EXISTS (
+                            SELECT 1 FROM scarlett_deliveries d
+                            WHERE d.step_id = s.id AND d.attempt = s.attempt
+                              AND (d.publishing_until IS NULL OR d.publishing_until <= {now})
+                              AND (d.sent_at IS NULL OR (d.sent_at <= {cutoff} AND d.available_at <= {cutoff}))
+                        ))
+                   )
+                 ORDER BY s.id LIMIT {limit}"
+            )
+            .select_as::<Uuid>()
+            .await
+        }
+        (Some(workflow_id), None) => {
+            db::query!(
+                "SELECT s.id FROM scarlett_steps s
+                 JOIN scarlett_workflows w ON w.id = s.workflow_id
+                 WHERE w.status = 'running' AND s.workflow_id = {workflow_id}
+                   AND (
+                        (s.state = 'running' AND s.lease_until IS NOT NULL AND s.lease_until <= {now})
+                        OR (s.state = 'queued' AND s.available_at <= {now} AND EXISTS (
+                            SELECT 1 FROM scarlett_deliveries d
+                            WHERE d.step_id = s.id AND d.attempt = s.attempt
+                              AND (d.publishing_until IS NULL OR d.publishing_until <= {now})
+                              AND (d.sent_at IS NULL OR (d.sent_at <= {cutoff} AND d.available_at <= {cutoff}))
+                        ))
+                   )
+                 ORDER BY s.id LIMIT {limit}"
+            )
+            .select_as::<Uuid>()
+            .await
+        }
+        (None, Some(after)) => {
+            db::query!(
+                "SELECT s.id FROM scarlett_steps s
+                 JOIN scarlett_workflows w ON w.id = s.workflow_id
+                 WHERE w.status = 'running' AND s.id > {after}
+                   AND (
+                        (s.state = 'running' AND s.lease_until IS NOT NULL AND s.lease_until <= {now})
+                        OR (s.state = 'queued' AND s.available_at <= {now} AND EXISTS (
+                            SELECT 1 FROM scarlett_deliveries d
+                            WHERE d.step_id = s.id AND d.attempt = s.attempt
+                              AND (d.publishing_until IS NULL OR d.publishing_until <= {now})
+                              AND (d.sent_at IS NULL OR (d.sent_at <= {cutoff} AND d.available_at <= {cutoff}))
+                        ))
+                   )
+                 ORDER BY s.id LIMIT {limit}"
+            )
+            .select_as::<Uuid>()
+            .await
+        }
+        (None, None) => {
+            db::query!(
+                "SELECT s.id FROM scarlett_steps s
+                 JOIN scarlett_workflows w ON w.id = s.workflow_id
+                 WHERE w.status = 'running'
+                   AND (
+                        (s.state = 'running' AND s.lease_until IS NOT NULL AND s.lease_until <= {now})
+                        OR (s.state = 'queued' AND s.available_at <= {now} AND EXISTS (
+                            SELECT 1 FROM scarlett_deliveries d
+                            WHERE d.step_id = s.id AND d.attempt = s.attempt
+                              AND (d.publishing_until IS NULL OR d.publishing_until <= {now})
+                              AND (d.sent_at IS NULL OR (d.sent_at <= {cutoff} AND d.available_at <= {cutoff}))
+                        ))
+                   )
+                 ORDER BY s.id LIMIT {limit}"
+            )
+            .select_as::<Uuid>()
+            .await
+        }
+    }
 }
 
 pub(crate) async fn stalled(scarlett: &Scarlett, workflow_id: Option<Uuid>) -> laravel::Result<bool> {
-    if !candidates(scarlett, workflow_id).await?.is_empty() {
+    if !candidates_batch(scarlett, workflow_id, None, 1).await?.is_empty() {
         return Ok(true);
     }
 
-    Ok(!failures::recovery_candidates(scarlett, workflow_id).await?.is_empty())
+    failures::has_recovery_candidate(scarlett, workflow_id).await
 }
 
 pub(crate) async fn resume(scarlett: &Scarlett, workflow_id: Option<Uuid>) -> laravel::Result<u64> {
     let mut recovered = 0;
 
-    for step_id in candidates(scarlett, workflow_id).await? {
-        if mutate(scarlett, step_id, StepOp::Recover).await?.happened() {
-            recovered += 1;
+    let mut after = None;
+    loop {
+        let batch = candidates_batch(scarlett, workflow_id, after, RECOVERY_BATCH_SIZE).await?;
+        let Some(last) = batch.last().copied() else {
+            break;
+        };
+
+        for step_id in batch {
+            if mutate(scarlett, step_id, StepOp::Recover).await?.happened() {
+                recovered += 1;
+            }
         }
+
+        after = Some(last);
     }
 
-    for failure_id in failures::recovery_candidates(scarlett, workflow_id).await? {
-        if failures::recover(scarlett, failure_id).await? {
-            recovered += 1;
+    let mut after = None;
+    loop {
+        let batch = failures::recovery_candidates_batch(scarlett, workflow_id, after, RECOVERY_BATCH_SIZE).await?;
+        let Some(last) = batch.last().copied() else {
+            break;
+        };
+
+        for failure_id in batch {
+            if failures::recover(scarlett, failure_id).await? {
+                recovered += 1;
+            }
         }
+
+        after = Some(last);
     }
 
     Ok(recovered)

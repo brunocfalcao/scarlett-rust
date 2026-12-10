@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 
-use laravel::db;
+use laravel::db::{self, Driver};
 use laravel::foundation::ApplicationBuilder;
 use laravel::str::Uuid;
 use laravel::testing::prelude::*;
@@ -110,6 +110,23 @@ pub fn configure() -> ApplicationBuilder {
 
 pub fn create() -> Application {
     configure().create()
+}
+
+/// Application for tests that install database triggers. On MySQL and MariaDB, DDL such as
+/// `CREATE TRIGGER` implicitly commits an open transaction, so those tests run outside the
+/// `refresh_database` wrapper transaction while PostgreSQL and SQLite keep full rollback isolation.
+pub fn create_for_triggers() -> Application {
+    let url = std::env::var("DATABASE_URL").unwrap_or_default();
+    if url.starts_with("mysql://") || url.starts_with("mariadb://") {
+        Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_providers(|providers| {
+                providers.add(provider());
+            })
+            .create()
+    } else {
+        create()
+    }
 }
 
 /// The engine with the default configuration and every fixture step.
@@ -238,71 +255,296 @@ pub async fn ddl(sql: String) {
         .unwrap();
 }
 
-/// Make the database itself refuse history rows that record a move to `to_state`. The refusal is a
-/// real database error raised inside the engine's own write. The trigger lives in the test's
-/// transaction and disappears with it.
-pub async fn block_history_insert(trigger: &str, to_state: &str, message: &str) {
-    ddl(format!(
-        "CREATE OR REPLACE FUNCTION {trigger}() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN \
-         IF NEW.to_state = '{to_state}' THEN RAISE EXCEPTION '{message}'; END IF; RETURN NEW; END $fn$; \
-         CREATE TRIGGER {trigger} BEFORE INSERT ON scarlett_history FOR EACH ROW EXECUTE FUNCTION {trigger}();"
-    ))
-    .await;
+async fn session_stmt(sql: String) {
+    db::default_connection()
+        .unwrap()
+        .query(db::sqlx::AssertSqlSafe(sql))
+        .unprepared()
+        .await
+        .unwrap();
 }
 
-/// Refuse the first `times` inserts of a child of `parent_key` with the given SQLSTATE. The count
-/// lives in a sequence, which keeps counting when the refused transaction rolls back.
+pub fn expected_trigger_sqlstate(pg_state: &str) -> String {
+    match db::default_connection().unwrap().driver() {
+        Driver::Postgres => pg_state.to_owned(),
+        Driver::MySql | Driver::MariaDb => match pg_state {
+            "P0001" => "45000".to_owned(),
+            "40P01" => "40001".to_owned(),
+            other => other.to_owned(),
+        },
+        Driver::Sqlite => "1811".to_owned(),
+    }
+}
+
+pub fn expected_duplicate_sqlstate() -> &'static str {
+    match db::default_connection().unwrap().driver() {
+        Driver::Postgres => "23505",
+        Driver::MySql | Driver::MariaDb => "23000",
+        Driver::Sqlite => "1555",
+    }
+}
+
+/// Make the database itself refuse history rows that record a move to `to_state`. The refusal is a
+/// real database error raised inside the engine's own write.
+pub async fn block_history_insert(trigger: &str, to_state: &str, message: &str) {
+    match db::default_connection().unwrap().driver() {
+        Driver::Postgres => {
+            ddl(format!(
+                "CREATE OR REPLACE FUNCTION {trigger}() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN \
+                 IF NEW.to_state = '{to_state}' THEN RAISE EXCEPTION '{message}'; END IF; RETURN NEW; END $fn$; \
+                 CREATE TRIGGER {trigger} BEFORE INSERT ON scarlett_history FOR EACH ROW EXECUTE FUNCTION {trigger}();"
+            ))
+            .await;
+        }
+        Driver::MySql | Driver::MariaDb => {
+            ddl(format!("DROP TRIGGER IF EXISTS {trigger}")).await;
+            ddl(format!(
+                "CREATE TRIGGER {trigger} BEFORE INSERT ON scarlett_history FOR EACH ROW \
+                 BEGIN IF NEW.to_state = '{to_state}' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '{message}'; END IF; END"
+            ))
+            .await;
+        }
+        Driver::Sqlite => {
+            ddl(format!("DROP TRIGGER IF EXISTS {trigger}")).await;
+            ddl(format!(
+                "CREATE TRIGGER {trigger} BEFORE INSERT ON scarlett_history \
+                 WHEN NEW.to_state = '{to_state}' \
+                 BEGIN SELECT RAISE(ABORT, '{message}'); END"
+            ))
+            .await;
+        }
+    }
+}
+
+/// Refuse the first `times` inserts of a child of `parent_key` with the given SQLSTATE.
 pub async fn block_child_inserts(trigger: &str, parent_key: &str, times: i64, sqlstate: &str) {
-    ddl(format!(
-        "CREATE SEQUENCE {trigger}_seq; \
-         CREATE OR REPLACE FUNCTION {trigger}() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN \
-         IF NEW.parent_key = '{parent_key}' AND nextval('{trigger}_seq') <= {times} THEN \
-         RAISE EXCEPTION 'private row text' USING ERRCODE = '{sqlstate}'; END IF; RETURN NEW; END $fn$; \
-         CREATE TRIGGER {trigger} BEFORE INSERT ON scarlett_steps FOR EACH ROW EXECUTE FUNCTION {trigger}();"
-    ))
-    .await;
+    match db::default_connection().unwrap().driver() {
+        Driver::Postgres => {
+            ddl(format!(
+                "CREATE SEQUENCE {trigger}_seq; \
+                 CREATE OR REPLACE FUNCTION {trigger}() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN \
+                 IF NEW.parent_key = '{parent_key}' AND nextval('{trigger}_seq') <= {times} THEN \
+                 RAISE EXCEPTION 'private row text' USING ERRCODE = '{sqlstate}'; END IF; RETURN NEW; END $fn$; \
+                 CREATE TRIGGER {trigger} BEFORE INSERT ON scarlett_steps FOR EACH ROW EXECUTE FUNCTION {trigger}();"
+            ))
+            .await;
+        }
+        Driver::MySql | Driver::MariaDb => {
+            let state = mysql_signal_state(sqlstate);
+            let msg = mysql_signal_message(sqlstate, "private row text");
+            session_stmt(format!("SET @_scarlett_trig_{trigger} = 0")).await;
+            ddl(format!("DROP TRIGGER IF EXISTS {trigger}")).await;
+            ddl(format!(
+                "CREATE TRIGGER {trigger} BEFORE INSERT ON scarlett_steps FOR EACH ROW \
+                 BEGIN IF NEW.parent_key = '{parent_key}' THEN \
+                 SET @_scarlett_trig_{trigger} = IFNULL(@_scarlett_trig_{trigger}, 0) + 1; \
+                 IF @_scarlett_trig_{trigger} <= {times} THEN \
+                 SIGNAL SQLSTATE '{state}' SET MESSAGE_TEXT = '{msg}'; END IF; END IF; END"
+            ))
+            .await;
+        }
+        Driver::Sqlite => {
+            let msg = sqlite_signal_message(sqlstate, "private row text");
+            ddl(format!("DROP TRIGGER IF EXISTS {trigger}")).await;
+            ddl(format!(
+                "CREATE TRIGGER {trigger} BEFORE INSERT ON scarlett_steps \
+                 WHEN NEW.parent_key = '{parent_key}' \
+                 BEGIN SELECT RAISE(ABORT, '{msg}'); END"
+            ))
+            .await;
+        }
+    }
 }
 
 /// Refuse the first `times` saves of a result on step `key` with the given SQLSTATE. The error text
 /// quotes `quoted`, the way a real database error quotes the row it refused.
 pub async fn block_result_save(trigger: &str, key: &str, times: i64, sqlstate: &str, quoted: &str) {
-    ddl(format!(
-        "CREATE SEQUENCE {trigger}_seq; \
-         CREATE OR REPLACE FUNCTION {trigger}() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN \
-         IF NEW.key = '{key}' AND NEW.has_result AND NOT OLD.has_result AND nextval('{trigger}_seq') <= {times} THEN \
-         RAISE EXCEPTION 'refused row: {quoted}' USING ERRCODE = '{sqlstate}'; END IF; RETURN NEW; END $fn$; \
-         CREATE TRIGGER {trigger} BEFORE UPDATE ON scarlett_steps FOR EACH ROW EXECUTE FUNCTION {trigger}();"
-    ))
-    .await;
+    match db::default_connection().unwrap().driver() {
+        Driver::Postgres => {
+            ddl(format!(
+                "CREATE SEQUENCE {trigger}_seq; \
+                 CREATE OR REPLACE FUNCTION {trigger}() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN \
+                 IF NEW.key = '{key}' AND NEW.has_result AND NOT OLD.has_result AND nextval('{trigger}_seq') <= {times} THEN \
+                 RAISE EXCEPTION 'refused row: {quoted}' USING ERRCODE = '{sqlstate}'; END IF; RETURN NEW; END $fn$; \
+                 CREATE TRIGGER {trigger} BEFORE UPDATE ON scarlett_steps FOR EACH ROW EXECUTE FUNCTION {trigger}();"
+            ))
+            .await;
+        }
+        Driver::MySql | Driver::MariaDb => {
+            let state = mysql_signal_state(sqlstate);
+            let msg = mysql_signal_message(sqlstate, &format!("refused row: {quoted}"));
+            session_stmt(format!("SET @_scarlett_trig_{trigger} = 0")).await;
+            ddl(format!("DROP TRIGGER IF EXISTS {trigger}")).await;
+            ddl(format!(
+                "CREATE TRIGGER {trigger} BEFORE UPDATE ON scarlett_steps FOR EACH ROW \
+                 BEGIN IF NEW.`key` = '{key}' AND NEW.has_result = 1 AND OLD.has_result = 0 THEN \
+                 SET @_scarlett_trig_{trigger} = IFNULL(@_scarlett_trig_{trigger}, 0) + 1; \
+                 IF @_scarlett_trig_{trigger} <= {times} THEN \
+                 SIGNAL SQLSTATE '{state}' SET MESSAGE_TEXT = '{msg}'; END IF; END IF; END"
+            ))
+            .await;
+        }
+        Driver::Sqlite => {
+            let msg = sqlite_signal_message(sqlstate, &format!("refused row: {quoted}"));
+            ddl(format!("DROP TRIGGER IF EXISTS {trigger}")).await;
+            ddl(format!(
+                "CREATE TRIGGER {trigger} BEFORE UPDATE ON scarlett_steps \
+                 WHEN NEW.\"key\" = '{key}' AND NEW.has_result = 1 AND OLD.has_result = 0 \
+                 BEGIN SELECT RAISE(ABORT, '{msg}'); END"
+            ))
+            .await;
+        }
+    }
 }
 
 /// Refuse the first `times` row changes of one kind on a table with the given SQLSTATE. `event` is
 /// INSERT, UPDATE or DELETE. [`trigger_calls`] tells how often the trigger ran.
 pub async fn refuse_row_changes(trigger: &str, table: &str, event: &str, times: i64, sqlstate: &str) {
-    ddl(format!(
-        "CREATE SEQUENCE {trigger}_seq; \
-         CREATE OR REPLACE FUNCTION {trigger}() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN \
-         IF nextval('{trigger}_seq') <= {times} THEN \
-         RAISE EXCEPTION 'refused for the test' USING ERRCODE = '{sqlstate}'; END IF; \
-         IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; RETURN NEW; END $fn$; \
-         CREATE TRIGGER {trigger} BEFORE {event} ON {table} FOR EACH ROW EXECUTE FUNCTION {trigger}();"
-    ))
-    .await;
+    match db::default_connection().unwrap().driver() {
+        Driver::Postgres => {
+            ddl(format!(
+                "CREATE SEQUENCE {trigger}_seq; \
+                 CREATE OR REPLACE FUNCTION {trigger}() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN \
+                 IF nextval('{trigger}_seq') <= {times} THEN \
+                 RAISE EXCEPTION 'refused for the test' USING ERRCODE = '{sqlstate}'; END IF; \
+                 IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; RETURN NEW; END $fn$; \
+                 CREATE TRIGGER {trigger} BEFORE {event} ON {table} FOR EACH ROW EXECUTE FUNCTION {trigger}();"
+            ))
+            .await;
+        }
+        Driver::MySql | Driver::MariaDb => {
+            let state = mysql_signal_state(sqlstate);
+            let msg = mysql_signal_message(sqlstate, "refused for the test");
+            session_stmt(format!("SET @_scarlett_trig_{trigger} = 0")).await;
+            ddl(format!("DROP TRIGGER IF EXISTS {trigger}")).await;
+            ddl(format!(
+                "CREATE TRIGGER {trigger} BEFORE {event} ON {table} FOR EACH ROW \
+                 BEGIN SET @_scarlett_trig_{trigger} = IFNULL(@_scarlett_trig_{trigger}, 0) + 1; \
+                 IF @_scarlett_trig_{trigger} <= {times} THEN \
+                 SIGNAL SQLSTATE '{state}' SET MESSAGE_TEXT = '{msg}'; END IF; END"
+            ))
+            .await;
+        }
+        Driver::Sqlite => {
+            let msg = sqlite_signal_message(sqlstate, "refused for the test");
+            ddl(format!("DROP TRIGGER IF EXISTS {trigger}")).await;
+            ddl(format!(
+                "CREATE TRIGGER {trigger} BEFORE {event} ON {table} \
+                 BEGIN SELECT RAISE(ABORT, '{msg}'); END"
+            ))
+            .await;
+        }
+    }
+}
+
+fn mysql_signal_state(sqlstate: &str) -> &str {
+    // MySQL/MariaDB SIGNAL accepts standard 5-character SQLSTATEs (alphanumeric, not starting with 00/01/02).
+    if sqlstate == "40P01" { "40001" } else { sqlstate }
+}
+
+fn mysql_signal_message(sqlstate: &str, base: &str) -> String {
+    if sqlstate == "40P01" {
+        format!("deadlock detected: {base}")
+    } else {
+        base.to_owned()
+    }
+}
+
+fn sqlite_signal_message(sqlstate: &str, base: &str) -> String {
+    if matches!(sqlstate, "40001" | "40P01" | "08006" | "57P03") {
+        format!("deadlock detected: {base}")
+    } else {
+        base.to_owned()
+    }
 }
 
 pub async fn trigger_calls(trigger: &str) -> i64 {
-    db::default_connection()
-        .unwrap()
-        .query(db::sqlx::AssertSqlSafe(format!(
-            "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM {trigger}_seq"
-        )))
-        .select_as::<i64>()
-        .await
-        .unwrap()[0]
+    match db::default_connection().unwrap().driver() {
+        Driver::Postgres => db::default_connection()
+            .unwrap()
+            .query(db::sqlx::AssertSqlSafe(format!(
+                "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM {trigger}_seq"
+            )))
+            .select_as::<i64>()
+            .await
+            .unwrap()[0],
+        Driver::MySql | Driver::MariaDb => db::default_connection()
+            .unwrap()
+            .query(db::sqlx::AssertSqlSafe(format!(
+                "SELECT CAST(IFNULL(@_scarlett_trig_{trigger}, 0) AS SIGNED)"
+            )))
+            .select_one_as::<i64>()
+            .await
+            .unwrap()
+            .unwrap_or(0),
+        Driver::Sqlite => 0,
+    }
 }
 
 pub async fn drop_trigger(trigger: &str, table: &str) {
-    ddl(format!("DROP TRIGGER {trigger} ON {table}")).await;
+    match db::default_connection().unwrap().driver() {
+        Driver::Postgres => ddl(format!("DROP TRIGGER IF EXISTS {trigger} ON {table}")).await,
+        Driver::MySql | Driver::MariaDb | Driver::Sqlite => ddl(format!("DROP TRIGGER IF EXISTS {trigger}")).await,
+    }
+}
+
+pub fn is_postgres() -> bool {
+    db::default_connection().unwrap().driver() == Driver::Postgres
+}
+
+pub fn is_sqlite() -> bool {
+    db::default_connection().unwrap().driver() == Driver::Sqlite
+}
+
+/// Runs an async block under a task-scoped `tracing` subscriber (surviving `.await` thread hops)
+/// and returns `(result, captured_messages)`.
+pub async fn with_captured_logs<T, Fut>(work: Fut) -> (T, Vec<String>)
+where
+    Fut: std::future::Future<Output = T>,
+{
+    use tracing::instrument::WithSubscriber;
+
+    struct Collector(Arc<Mutex<Vec<String>>>);
+
+    struct MessageVisitor(String);
+    impl tracing::field::Visit for MessageVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            self.0.push_str(&format!("{}={value:?}", field.name()));
+        }
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            self.0.push_str(&format!("{}={value}", field.name()));
+        }
+    }
+
+    impl tracing::Subscriber for Collector {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = MessageVisitor(String::new());
+            event.record(&mut visitor);
+            self.0.lock().unwrap().push(visitor.0);
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    let entries = Arc::new(Mutex::new(Vec::new()));
+    let outcome = work.with_subscriber(Collector(Arc::clone(&entries))).await;
+    let messages = entries.lock().unwrap().clone();
+
+    (outcome, messages)
 }
 
 pub fn message(error: &laravel::Error) -> String {
@@ -1014,6 +1256,7 @@ impl QueryLog {
                     query
                         .sql
                         .to_lowercase()
+                        .replace(['"', '`'], "")
                         .split_whitespace()
                         .collect::<Vec<_>>()
                         .join(" "),

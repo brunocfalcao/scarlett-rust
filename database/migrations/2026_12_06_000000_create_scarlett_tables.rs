@@ -1,6 +1,9 @@
-use laravel::db::{self, AnyTransaction};
+use laravel::db::{self, AnyTransaction, Driver};
 
 pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+    let driver = tx.driver();
+    let mysql_family = matches!(driver, Driver::MySql | Driver::MariaDb);
+
     tx.schema()
         .create("scarlett_control", |table| {
             table.string("id").primary();
@@ -8,9 +11,14 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
         })
         .await?;
 
-    db::query!(tx, "INSERT INTO scarlett_control (id, cooldown) VALUES ('admission', false)")
-        .insert()
-        .await?;
+    let admission = "admission";
+    let cooldown = false;
+    db::query!(
+        tx,
+        "INSERT INTO scarlett_control (id, cooldown) VALUES ({admission}, {cooldown})"
+    )
+    .insert()
+    .await?;
 
     tx.schema()
         .create("scarlett_workflows", |table| {
@@ -42,11 +50,26 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                 .foreign_uuid("workflow_id")
                 .references("scarlett_workflows")
                 .restrict_on_delete();
-            table.string("key");
+            {
+                let col = table.string("key");
+                if mysql_family {
+                    col.charset("utf8mb4").collation("utf8mb4_0900_bin");
+                }
+            }
             table.string("class");
             table.string("state").index();
-            table.string("parent_key").nullable();
-            table.string("rescues_key").nullable();
+            {
+                let col = table.string("parent_key").nullable();
+                if mysql_family {
+                    col.charset("utf8mb4").collation("utf8mb4_0900_bin");
+                }
+            }
+            {
+                let col = table.string("rescues_key").nullable();
+                if mysql_family {
+                    col.charset("utf8mb4").collation("utf8mb4_0900_bin");
+                }
+            }
             table.json("dependencies");
             table.json("inputs");
             table.json("result").nullable();
@@ -120,9 +143,28 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             table.text("name");
             table.uuid("workflow_id").nullable();
 
-            table.index("subject_id").name("scarlett_slots_subject_lookup").algorithm("hash");
+            match driver {
+                Driver::Postgres => {
+                    table.index("subject_id").name("scarlett_slots_subject_lookup").algorithm("hash");
+                }
+                Driver::Sqlite => {
+                    table
+                        .index(["subject_id", "subject_type"])
+                        .name("scarlett_slots_subject_lookup");
+                }
+                Driver::MySql | Driver::MariaDb => {}
+            }
         })
         .await?;
+
+    if mysql_family {
+        db::query!(
+            tx,
+            "CREATE INDEX scarlett_slots_subject_lookup ON scarlett_subject_slots (`subject_id`(191), `subject_type`(191))"
+        )
+        .statement()
+        .await?;
+    }
 
     tx.schema()
         .create("scarlett_failures", |table| {

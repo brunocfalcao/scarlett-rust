@@ -1,7 +1,7 @@
 //! Extra coverage beyond the PHP suite: the whole state table, every decision in every phase, the
 //! edges of the retry budget, redelivery, and the shape of the installed schema.
 
-use laravel::db;
+use laravel::db::{self, Driver};
 use laravel::queue;
 use laravel::str::Uuid;
 use laravel::testing::prelude::*;
@@ -494,12 +494,31 @@ async fn a_delivery_for_a_step_that_another_worker_is_running_does_nothing(_app:
 
 #[laravel::test(app = crate::common::create)]
 async fn the_migrations_install_exactly_the_scarlett_tables(_app: Application) -> laravel::Result<()> {
-    let tables = db::query!(
-        "SELECT table_name::text FROM information_schema.tables
-         WHERE table_schema = current_schema() AND table_name LIKE 'scarlett%' ORDER BY table_name"
-    )
-    .select_as::<String>()
-    .await?;
+    let driver = db::default_connection()?.driver();
+    let mut tables = match driver {
+        Driver::Postgres => {
+            db::query!(
+                "SELECT table_name::text FROM information_schema.tables
+                 WHERE table_schema = current_schema() AND table_name LIKE 'scarlett%' ORDER BY table_name"
+            )
+            .select_as::<String>()
+            .await?
+        }
+        Driver::MySql | Driver::MariaDb => {
+            db::query!(
+                "SELECT table_name FROM information_schema.tables
+                 WHERE table_schema = DATABASE() AND table_name LIKE 'scarlett%' ORDER BY table_name"
+            )
+            .select_as::<String>()
+            .await?
+        }
+        Driver::Sqlite => {
+            db::query!("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'scarlett%' ORDER BY name")
+                .select_as::<String>()
+                .await?
+        }
+    };
+    tables.sort();
 
     assert_eq!(
         tables,
@@ -516,24 +535,57 @@ async fn the_migrations_install_exactly_the_scarlett_tables(_app: Application) -
         ]
     );
 
-    let lock_columns = db::query!(
-        "SELECT column_name::text, data_type::text, is_nullable::text FROM information_schema.columns
-         WHERE table_schema = current_schema() AND table_name = 'scarlett_step_locks' ORDER BY ordinal_position"
-    )
-    .select_as::<(String, String, String)>()
-    .await?;
-    let lock_columns: Vec<_> = lock_columns
-        .iter()
-        .map(|(name, kind, nullable)| (name.as_str(), kind.as_str(), nullable.as_str()))
-        .collect();
-    assert_eq!(
-        lock_columns
-            .iter()
-            .map(|column| (column.0, column.2))
-            .collect::<Vec<_>>(),
-        vec![("name", "NO"), ("owner", "NO"), ("expires_at", "NO")]
-    );
-    assert!(lock_columns[2].1.starts_with("timestamp"), "{lock_columns:?}");
+    match driver {
+        Driver::Postgres => {
+            let lock_columns = db::query!(
+                "SELECT column_name::text, data_type::text, is_nullable::text FROM information_schema.columns
+                 WHERE table_schema = current_schema() AND table_name = 'scarlett_step_locks' ORDER BY ordinal_position"
+            )
+            .select_as::<(String, String, String)>()
+            .await?;
+            assert_eq!(
+                lock_columns
+                    .iter()
+                    .map(|(name, _, nullable)| (name.as_str(), nullable.as_str()))
+                    .collect::<Vec<_>>(),
+                vec![("name", "NO"), ("owner", "NO"), ("expires_at", "NO")]
+            );
+            assert!(lock_columns[2].1.starts_with("timestamp"), "{lock_columns:?}");
+        }
+        Driver::MySql | Driver::MariaDb => {
+            let lock_columns = db::query!(
+                "SELECT column_name, data_type, is_nullable FROM information_schema.columns
+                 WHERE table_schema = DATABASE() AND table_name = 'scarlett_step_locks' ORDER BY ordinal_position"
+            )
+            .select_as::<(String, String, String)>()
+            .await?;
+            assert_eq!(
+                lock_columns
+                    .iter()
+                    .map(|(name, _, nullable)| (name.as_str(), nullable.as_str()))
+                    .collect::<Vec<_>>(),
+                vec![("name", "NO"), ("owner", "NO"), ("expires_at", "NO")]
+            );
+            assert!(
+                lock_columns[2].1.eq_ignore_ascii_case("datetime")
+                    || lock_columns[2].1.eq_ignore_ascii_case("timestamp"),
+                "{lock_columns:?}"
+            );
+        }
+        Driver::Sqlite => {
+            let lock_columns =
+                db::query!("SELECT name, type, \"notnull\" FROM pragma_table_info('scarlett_step_locks') ORDER BY cid")
+                    .select_as::<(String, String, i64)>()
+                    .await?;
+            assert_eq!(
+                lock_columns
+                    .iter()
+                    .map(|(name, _, not_null)| (name.as_str(), *not_null))
+                    .collect::<Vec<_>>(),
+                vec![("name", 1), ("owner", 1), ("expires_at", 1)]
+            );
+        }
+    }
 
     assert_eq!(
         db::query!("SELECT cooldown FROM scarlett_control WHERE id = 'admission'")
@@ -547,37 +599,74 @@ async fn the_migrations_install_exactly_the_scarlett_tables(_app: Application) -
 
 #[laravel::test(app = crate::common::create)]
 async fn no_foreign_key_deletes_rows_on_its_own(_app: Application) -> laravel::Result<()> {
-    let rules = db::query!(
-        "SELECT child.relname::text, constraint_row.confdeltype::text
-         FROM pg_constraint constraint_row
-         JOIN pg_class child ON child.oid = constraint_row.conrelid
-         JOIN pg_namespace namespace ON namespace.oid = child.relnamespace
-         WHERE constraint_row.contype = 'f' AND namespace.nspname = current_schema() AND child.relname LIKE 'scarlett%'
-         ORDER BY 1, 2"
-    )
-    .select_as::<(String, String)>()
-    .await?;
+    match db::default_connection()?.driver() {
+        Driver::Postgres => {
+            let rules = db::query!(
+                "SELECT child.relname::text, constraint_row.confdeltype::text
+                 FROM pg_constraint constraint_row
+                 JOIN pg_class child ON child.oid = constraint_row.conrelid
+                 JOIN pg_namespace namespace ON namespace.oid = child.relnamespace
+                 WHERE constraint_row.contype = 'f' AND namespace.nspname = current_schema() AND child.relname LIKE 'scarlett%'
+                 ORDER BY 1, 2"
+            )
+            .select_as::<(String, String)>()
+            .await?;
 
-    assert!(
-        rules.len() >= 5,
-        "the tables are tied together by foreign keys: {rules:?}"
-    );
-    for (table, rule) in &rules {
-        // r = restrict, a = no action, n = set null. c would be a cascade.
-        assert!(
-            matches!(rule.as_str(), "r" | "a" | "n"),
-            "{table} has delete rule {rule}"
-        );
+            assert!(
+                rules.len() >= 5,
+                "the tables are tied together by foreign keys: {rules:?}"
+            );
+            for (table, rule) in &rules {
+                assert!(
+                    matches!(rule.as_str(), "r" | "a" | "n"),
+                    "{table} has delete rule {rule}"
+                );
+            }
+
+            let cascades = db::query!(
+                "SELECT count(*) FROM pg_constraint constraint_row
+                 JOIN pg_class child ON child.oid = constraint_row.conrelid
+                 WHERE constraint_row.contype = 'f' AND child.relname LIKE 'scarlett%' AND (constraint_row.confdeltype = 'c' OR constraint_row.confupdtype = 'c')"
+            )
+            .select_one_as::<i64>()
+            .await?;
+            assert_eq!(cascades, Some(0));
+        }
+        Driver::MySql | Driver::MariaDb => {
+            let rules = db::query!(
+                "SELECT table_name, delete_rule FROM information_schema.referential_constraints
+                 WHERE constraint_schema = DATABASE() AND table_name LIKE 'scarlett%'
+                 ORDER BY 1, 2"
+            )
+            .select_as::<(String, String)>()
+            .await?;
+            assert!(rules.len() >= 5, "{rules:?}");
+            for (table, rule) in &rules {
+                assert_ne!(rule.to_uppercase(), "CASCADE", "{table} has delete rule {rule}");
+            }
+        }
+        Driver::Sqlite => {
+            let mut total = 0;
+            for table in [
+                "scarlett_steps",
+                "scarlett_deliveries",
+                "scarlett_history",
+                "scarlett_failures",
+            ] {
+                let rules = db::default_connection()?
+                    .query(db::sqlx::AssertSqlSafe(format!(
+                        "SELECT on_delete FROM pragma_foreign_key_list('{table}')"
+                    )))
+                    .select_as::<String>()
+                    .await?;
+                total += rules.len();
+                for rule in rules {
+                    assert_ne!(rule.to_uppercase(), "CASCADE", "{table} has delete rule {rule}");
+                }
+            }
+            assert!(total >= 5, "expected at least 5 foreign keys, found {total}");
+        }
     }
-
-    let cascades = db::query!(
-        "SELECT count(*) FROM pg_constraint constraint_row
-         JOIN pg_class child ON child.oid = constraint_row.conrelid
-         WHERE constraint_row.contype = 'f' AND child.relname LIKE 'scarlett%' AND (constraint_row.confdeltype = 'c' OR constraint_row.confupdtype = 'c')"
-    )
-    .select_one_as::<i64>()
-    .await?;
-    assert_eq!(cascades, Some(0));
 
     Ok(())
 }

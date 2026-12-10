@@ -2,7 +2,7 @@
 //! here a step is built from its inputs and handled with its context, so the snapshot keys are
 //! `build` and `handle` (see PARITY.md).
 
-use laravel::db;
+use laravel::db::{self, Driver};
 use laravel::queue;
 use laravel::testing::prelude::*;
 use scarlett::{
@@ -220,12 +220,29 @@ async fn records_resolved_prerequisite_values_and_preserves_empty_and_falsey_res
         assert_eq!(status_of(flow.id).await, "completed", "{value}");
     }
 
-    let result_columns = db::query!(
-        "SELECT count(*) FROM information_schema.columns
-         WHERE table_schema = current_schema() AND table_name = 'scarlett_workflows' AND column_name = 'result'"
-    )
-    .select_one_as::<i64>()
-    .await?;
+    let result_columns = match db::default_connection()?.driver() {
+        Driver::Postgres => {
+            db::query!(
+                "SELECT count(*) FROM information_schema.columns
+                 WHERE table_schema = current_schema() AND table_name = 'scarlett_workflows' AND column_name = 'result'"
+            )
+            .select_one_as::<i64>()
+            .await?
+        }
+        Driver::MySql | Driver::MariaDb => {
+            db::query!(
+                "SELECT count(*) FROM information_schema.columns
+                 WHERE table_schema = DATABASE() AND table_name = 'scarlett_workflows' AND column_name = 'result'"
+            )
+            .select_one_as::<i64>()
+            .await?
+        }
+        Driver::Sqlite => {
+            db::query!("SELECT count(*) FROM pragma_table_info('scarlett_workflows') WHERE name = 'result'")
+                .select_one_as::<i64>()
+                .await?
+        }
+    };
     assert_eq!(result_columns, Some(0));
 
     Ok(())

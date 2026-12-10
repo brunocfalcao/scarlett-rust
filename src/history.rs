@@ -1,4 +1,4 @@
-use laravel::db;
+use laravel::db::{self, col};
 use laravel::str::Uuid;
 use laravel::time::Timestamp;
 
@@ -148,8 +148,12 @@ const STEP_DELETE_CHUNK_SIZE: usize = 500;
 /// Children before parents: no foreign key cascades, so each table is emptied by hand. Step rows are
 /// removed in bounded chunks so one very wide workflow never builds an unbounded statement.
 async fn remove(workflow_id: Uuid) -> laravel::Result<()> {
-    let step_ids = db::query!("SELECT id FROM scarlett_steps WHERE workflow_id = {workflow_id} ORDER BY id FOR UPDATE")
-        .select_as::<Uuid>()
+    let step_ids: Vec<Uuid> = db::table("scarlett_steps")
+        .select(["id"])
+        .filter(col("workflow_id").eq(workflow_id))
+        .order_by("id")
+        .lock_for_update()
+        .get()
         .await?;
 
     db::query!("DELETE FROM scarlett_failures WHERE workflow_id = {workflow_id}")
@@ -182,20 +186,22 @@ async fn settled(workflow: &WorkflowRecord) -> laravel::Result<bool> {
         return Ok(false);
     }
 
-    let workflow_id = workflow.id;
-    let unfinished = db::query!(
-        "SELECT id FROM scarlett_failures
-         WHERE workflow_id = {workflow_id} AND status IN ('pending', 'queued', 'running') LIMIT 1 FOR UPDATE"
-    )
-    .select_as::<Uuid>()
-    .await?;
+    let unfinished: Option<Uuid> = db::table("scarlett_failures")
+        .select(["id"])
+        .filter(col("workflow_id").eq(workflow.id) & col("status").is_in(["pending", "queued", "running"]))
+        .lock_for_update()
+        .first()
+        .await?;
 
-    if !unfinished.is_empty() {
+    if unfinished.is_some() {
         return Ok(false);
     }
 
-    let states = db::query!("SELECT state FROM scarlett_steps WHERE workflow_id = {workflow_id} FOR UPDATE")
-        .select_as::<crate::state::StepState>()
+    let states: Vec<crate::state::StepState> = db::table("scarlett_steps")
+        .select(["state"])
+        .filter(col("workflow_id").eq(workflow.id))
+        .lock_for_update()
+        .get()
         .await?;
 
     Ok(states.iter().all(|state| state.is_settled()))

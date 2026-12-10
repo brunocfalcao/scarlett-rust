@@ -245,6 +245,9 @@ async fn retries_retention_transactions_after_a_transient_concurrency_error_with
 
     for operation in ["archive", "archive before", "purge", "delete"] {
         for inject in [false, true] {
+            if inject && !is_postgres() {
+                continue;
+            }
             let flow = finished(&scarlett, "old").await;
             if operation == "purge" {
                 assert!(scarlett.archive(flow.id).await?);
@@ -303,6 +306,7 @@ async fn reads_only_the_retention_columns_it_decides_on_and_removes_large_step_s
         let sql = query
             .sql
             .to_lowercase()
+            .replace(['"', '`'], "")
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");

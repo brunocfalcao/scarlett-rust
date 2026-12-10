@@ -13,6 +13,7 @@ mod durable_failure;
 mod execution_efficiency;
 mod extension;
 mod flood;
+mod hardening;
 mod input_recovery;
 mod keeper;
 mod lifecycle;

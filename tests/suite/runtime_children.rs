@@ -314,10 +314,11 @@ async fn hands_off_a_valid_handle_child_plan_once_and_waits_for_its_child(_app: 
     Ok(())
 }
 
-#[laravel::test(app = crate::common::create)]
+#[laravel::test(app = crate::common::create_for_triggers)]
 async fn settles_a_child_handoff_that_cannot_be_saved_as_a_result_persistence_failure(
-    _app: Application,
+    app: Application,
 ) -> laravel::Result<()> {
+    app.command("migrate").await.assert_successful();
     let _queue = queue::fake();
     let scarlett = scarlett();
 
@@ -329,19 +330,22 @@ async fn settles_a_child_handoff_that_cannot_be_saved_as_a_result_persistence_fa
     block_history_insert("block_handoff", "waitingforchildren", "handoff blocked").await;
 
     run_step(&scarlett, flow.id, "parent").await;
+    drop_trigger("block_handoff", "scarlett_history").await;
 
     let parent = step(flow.id, "parent").await;
     assert_eq!(probe::count(flow.id, "plan-actions"), 1);
     assert_eq!(probe::count(flow.id, "plan-exceptions"), 0);
     assert_eq!(parent.state.as_str(), "failed");
+    let expected_state = expected_trigger_sqlstate("P0001");
     assert_eq!(
         parent.error.as_deref(),
-        Some("Database error [SQLSTATE P0001] (details in the application log)")
+        Some(format!("Database error [SQLSTATE {expected_state}] (details in the application log)").as_str())
     );
     assert_eq!(step_count(flow.id).await, 1);
 
     let history = scarlett::HistoryRecord::for_step(parent.id).await?;
     assert_eq!(history.iter().filter(|row| row.to_state == "failed").count(), 1);
+    let _ = scarlett.delete(flow.id, true).await;
 
     Ok(())
 }
@@ -372,10 +376,11 @@ async fn records_a_rejected_exception_handler_child_plan_as_a_handler_crash_with
     Ok(())
 }
 
-#[laravel::test(app = crate::common::create)]
+#[laravel::test(app = crate::common::create_for_triggers)]
 async fn classifies_a_passing_database_error_during_a_handle_child_handoff_so_the_step_retries_it(
     app: Application,
 ) -> laravel::Result<()> {
+    app.command("migrate").await.assert_successful();
     let _queue = queue::fake();
     app.freeze_second();
     let scarlett = engine(|config| config.transaction_attempts = 5);
@@ -392,15 +397,17 @@ async fn classifies_a_passing_database_error_during_a_handle_child_handoff_so_th
         block_child_inserts(&format!("block_child_{label}"), "parent", 5, sqlstate).await;
 
         run_step(&scarlett, flow.id, "parent").await;
+        drop_trigger(&format!("block_child_{label}"), "scarlett_steps").await;
 
         let parent = step(flow.id, "parent").await;
         assert_eq!(probe::count(flow.id, "plan-actions"), 1, "{label}");
         assert_eq!(probe::count(flow.id, "plan-exceptions"), 1, "{label}");
         assert_eq!(parent.state.as_str(), "queued", "{label}");
         assert_eq!(parent.failures, 1, "{label}");
+        let expected_state = expected_trigger_sqlstate(sqlstate);
         assert_eq!(
             parent.error.as_deref(),
-            Some(format!("Database error [SQLSTATE {sqlstate}] (details in the application log)").as_str())
+            Some(format!("Database error [SQLSTATE {expected_state}] (details in the application log)").as_str())
         );
         assert_eq!(step_count(flow.id).await, 1, "{label}");
 
@@ -414,13 +421,7 @@ async fn classifies_a_passing_database_error_during_a_handle_child_handoff_so_th
             "{label}"
         );
         assert_eq!(children_of(flow.id, "parent").await.len(), 1, "{label}");
-
-        db::default_connection()?
-            .query(db::sqlx::AssertSqlSafe(format!(
-                "DROP TRIGGER block_child_{label} ON scarlett_steps"
-            )))
-            .unprepared()
-            .await?;
+        let _ = scarlett.delete(flow.id, true).await;
     }
 
     Ok(())
@@ -451,10 +452,11 @@ async fn settles_a_rejected_child_plan_once_even_when_its_rejection_text_mention
     Ok(())
 }
 
-#[laravel::test(app = crate::common::create)]
+#[laravel::test(app = crate::common::create_for_triggers)]
 async fn leaves_a_database_error_during_throttling_to_lease_recovery_instead_of_the_action_classifier(
-    _app: Application,
+    app: Application,
 ) -> laravel::Result<()> {
+    app.command("migrate").await.assert_successful();
     let _queue = queue::fake();
     let scarlett = scarlett();
 
@@ -467,6 +469,7 @@ async fn leaves_a_database_error_during_throttling_to_lease_recovery_instead_of_
     let parent = step(flow.id, "parent").await;
 
     let error = scarlett.run_step(parent.id, parent.attempt.unwrap()).await.unwrap_err();
+    drop_trigger("block_requeue", "scarlett_history").await;
     assert!(error.to_string().contains("requeue blocked"), "{error}");
 
     let after = step(flow.id, "parent").await;
@@ -474,6 +477,7 @@ async fn leaves_a_database_error_during_throttling_to_lease_recovery_instead_of_
     assert_eq!(probe::count(flow.id, "plan-exceptions"), 0);
     assert_eq!(after.state.as_str(), "running");
     assert!(!after.action_completed);
+    let _ = scarlett.delete(flow.id, true).await;
 
     Ok(())
 }
@@ -912,6 +916,7 @@ async fn runs_runtime_child_failure_hooks_before_the_parent_and_preserves_the_ty
 async fn hands_a_finished_runtime_child_result_to_parent_verification(_app: Application) -> laravel::Result<()> {
     let _queue = queue::fake();
     let scarlett = scarlett();
+    let log = QueryLog::install();
 
     let flow = scarlett
         .start(Workflow::new(vec![
@@ -924,7 +929,16 @@ async fn hands_a_finished_runtime_child_result_to_parent_verification(_app: Appl
     run_step(&scarlett, flow.id, "original").await;
     let child = children_of(flow.id, "original").await.remove(0);
 
+    log.start();
     run_step(&scarlett, flow.id, &child.key).await;
+    let step_updates: Vec<String> = log
+        .stop()
+        .into_iter()
+        .filter(|sql| sql.starts_with("update scarlett_steps set"))
+        .collect();
+    // Claim child, build+handle argument snapshots, save child result, finish child, and one
+    // combined write moving the parent to queued/verifying with the adopted result (6 writes).
+    assert_eq!(step_updates.len(), 6, "{step_updates:?}");
 
     let original = step(flow.id, "original").await;
     assert_eq!(original.state.as_str(), "queued");

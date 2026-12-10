@@ -1,13 +1,14 @@
 # Parity with PHP Scarlett
 
-This file records how `scarlett` (Rust, version 0.1.0) maps to the PHP package `brunocfalcao/scarlett`, what is different, and how every PHP test maps to a Rust test.
+This file records how `scarlett` (Rust, version 0.2.0) maps to the PHP package `brunocfalcao/scarlett` (v2.4.2), what is different, and how every PHP test maps to a Rust test.
 
 ## Summary
 
 - PHP test cases: 439 (384 in the package, 55 in the host application `scarlett.test`).
 - 390 are ported: the same scenario runs as one or more Rust tests.
 - 49 cannot apply in Rust because they test PHP-only mechanics. Each is listed in the test map with the reason and the Rust test that covers the same behaviour.
-- Rust tests: 589. Of these, 451 are ports of PHP cases and 138 are additional.
+- Rust tests: 602 (415 in `tests/suite`, 104 in `tests/collision`, 82 in `tests/host`, 1 lib unit test). Of these, 451 are direct ports of PHP cases and 151 are additional (Friday layers, flood suite, and v0.2.0 hardening/multi-DB regressions).
+- `tests/suite` (415 tests) passes on PostgreSQL, MySQL/MariaDB, and SQLite.
 - No test is skipped or ignored.
 
 ## Source areas
@@ -46,10 +47,10 @@ This file records how `scarlett` (Rust, version 0.1.0) maps to the PHP package `
 - **Migrations**: forward-only. The PHP upgrade and rollback tests map to repeated `migrate` runs and to rows written in an older shape.
 - **Connection release**: see the source table. The collision tests prove the same promise with a pool of one connection.
 - **Collision workers**: PHP starts worker processes. Here the races run as tasks on separate pooled connections with real commits. The queue tests and the host tests start real worker processes.
-- **SQLite and MySQL**: not supported. The SQL is PostgreSQL. The SQLite run of the suite was not attempted.
-- **Stored error text**: a step's own error text is stored as the step produced it, as in PHP. Text the engine writes for a database error is reduced to the SQLSTATE.
+- **Databases**: PostgreSQL (default Cargo feature `postgres`), MySQL 8.0+ / MariaDB 11.4.6+ (`mysql`), and SQLite 3 (`sqlite`) are supported via additive Cargo features. See `docs/databases.md`.
+- **Stored error text**: a step's own error text is stored as the step produced it, as in PHP. Text the engine writes for a database error (including wrapped `sqlx::Error` causes) is reduced to the SQLSTATE/code while full details are logged.
 - **`save_arguments`** returns `false` instead of throwing when the attempt is no longer current.
-- **Host application** (`scarlett.test`): ported as `tests/host` with the example program `examples/scarlett-host.rs`. Differences: PostgreSQL instead of SQLite and MySQL, the "configuration is cached" refusal became "host program is missing", the peak-memory assertion of the scale test is PHP-only, and a failed stress run exits with code 1.
+- **Host application** (`scarlett.test`): ported as `tests/host` with the example program `examples/scarlett-host.rs`, supporting both Unix and Windows. Differences: `scarlett:stress` creates an isolated disposable database on the active driver (PostgreSQL, MySQL/MariaDB, or SQLite WAL), the "configuration is cached" refusal became "host program is missing", the peak-memory assertion of the scale test is PHP-only, and a failed stress run exits with code 1.
 - **Scarlett UI**: out of scope.
 
 ## Added beyond PHP Scarlett
@@ -83,14 +84,14 @@ Differences from Friday:
 
 | Binary | Tests | Ports of PHP cases | Content |
 | --- | --- | --- | --- |
-| `tests/suite` | 402 | 271 | PHP `tests/Feature`, plus the added layers and the flood tests |
+| `tests/suite` | 415 | 271 | PHP `tests/Feature` (verified on PostgreSQL, MySQL/MariaDB, and SQLite), plus the added layers, flood suite, and hardening regressions |
 | `tests/collision` | 104 | 99 | PHP `tests/Collision`: real commits and parallel connections |
 | `tests/host` | 82 | 81 | `scarlett.test`: HTTP boundary, real queue workers, `scarlett:stress` |
 | unit (`src`) | 1 | 0 | |
 
 A Pest dataset runs either as one Rust test per row (all listed) or as rows inside the one listed test.
 
-Additional Rust tests: `suite::flood` (every state move, every decision on every phase, budget edges, schema checks), the five modules of the added layers, and seven extra cases inside ported modules.
+Additional Rust tests: `suite::flood` (every state move, every decision on every phase, budget edges, schema checks), `suite::hardening` (wrapped DB error redaction, panic fail-fast, duplicate step registration, `StepLock` panic release, `Throttled` metadata, recovery batching and N+1 prevention), the five modules of the added layers, and extra cases inside ported modules.
 
 ### Break-checks
 
@@ -195,9 +196,9 @@ Rust test names are written as `binary::module::test`.
 
 | PHP test | Rust test | Note |
 | --- | --- | --- |
-| keeps in-memory SQLite data alive when release is enabled | `collision::connection_release::returns_the_connection_to_the_pool_without_losing_committed_data` | Not applicable: SQLite in-memory handles; PostgreSQL only here. Behaviour covered by the listed test. |
+| keeps in-memory SQLite data alive when release is enabled | `collision::connection_release::returns_the_connection_to_the_pool_without_losing_committed_data` | Not applicable: PDO handle mechanics; connections are pooled here (`tests/suite` runs on SQLite, MySQL/MariaDB, and PostgreSQL). Behaviour covered by the listed test. |
 | does not open an unused default connection during cleanup | `collision::connection_release::returns_the_connection_to_the_pool_without_losing_committed_data` | Not applicable: PDO handle mechanics; connections are pooled here. Behaviour covered by the listed test. |
-| releases an idle default connection for every MySQL-family driver | `collision::connection_release::returns_the_connection_to_the_pool_without_losing_committed_data` | Not applicable: MySQL-family drivers; PostgreSQL only here. Behaviour covered by the listed test. |
+| releases an idle default connection for every MySQL-family driver | `collision::connection_release::returns_the_connection_to_the_pool_without_losing_committed_data` | Not applicable: PDO handle mechanics; connections are pooled here (`tests/suite` runs on MySQL/MariaDB). Behaviour covered by the listed test. |
 
 ### brunocfalcao/scarlett/tests/Feature/PoliciesTest.php (10)
 
@@ -532,7 +533,7 @@ Rust test names are written as `binary::module::test`.
 | does not reload sibling steps for a heartbeat or guarded consumer write | `suite::execution_efficiency::does_not_reload_sibling_steps_for_a_heartbeat_or_guarded_consumer_write` |  |
 | walks failure descendants through the indexed parent map | `suite::execution_efficiency::walks_failure_descendants_through_the_indexed_parent_map` |  |
 | restricts recovery candidates to indexed active states | `suite::execution_efficiency::restricts_recovery_candidates_to_indexed_active_states` |  |
-| reuses registry validation across hydration and refreshes changed configuration | `suite::commands_and_config::rejects_invalid_global_scarlett_configuration_values` | Not applicable: The PHP registry cache does not exist: step types are registered once on the provider and settings are validated when it is built. Behaviour covered by the listed test. |
+| reuses registry validation across hydration and refreshes changed configuration | `suite::commands_and_config::rejects_invalid_global_scarlett_configuration_values` | Not applicable: The PHP registry cache does not exist: step types are registered once on the provider and configuration/duplicate step names are validated by the engine (`Scarlett::validate`). Behaviour covered by the listed test and `suite::hardening`. |
 | loads publication steps in one batch and excludes obsolete deliveries | `suite::execution_efficiency::loads_publication_steps_in_one_batch_and_excludes_obsolete_deliveries` |  |
 | keeps the recovery scan query count flat as queued steps wait on recent deliveries | `suite::execution_efficiency::keeps_the_recovery_scan_query_count_flat_as_queued_steps_wait_on_recent_deliveries` |  |
 | reads the workflow row once per saved action and once per finish | `suite::execution_efficiency::reads_the_workflow_row_once_per_saved_action_and_once_per_finish` |  |

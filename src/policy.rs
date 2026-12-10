@@ -1,10 +1,12 @@
 //! Opt-in step settings: one constant on a step type gives it a retry budget, a doubling backoff,
 //! a time limit with a matching lease, and a rule for each kind of error.
 
-use laravel::db::sqlx;
+#[cfg(feature = "sqlite")]
+use laravel::db::sqlx::error::DatabaseError;
+use laravel::db::sqlx::{self, error::ErrorKind};
 
 use crate::config::ExecutionOptions;
-use crate::error::Throttled;
+use crate::error::{Throttled, find_sqlx_error};
 use crate::step::Failure;
 
 /// The reason saved on a step that was failed because it ran past its time limit.
@@ -24,7 +26,7 @@ pub const RETRYABLE_SQL_STATES: [&str; 8] = ["40001", "40P01", "08006", "08001",
 /// table or column, a syntax error and a number out of range.
 pub const PERMANENT_SQL_STATES: [&str; 7] = ["23505", "23502", "23503", "42P01", "42703", "42601", "22003"];
 
-pub const RETRYABLE_SQL_MESSAGES: [&str; 7] = [
+pub const RETRYABLE_SQL_MESSAGES: [&str; 11] = [
     "deadlock detected",
     "could not serialize access",
     "canceling statement due to lock timeout",
@@ -32,6 +34,10 @@ pub const RETRYABLE_SQL_MESSAGES: [&str; 7] = [
     "connection reset by peer",
     "SSL connection has been closed unexpectedly",
     "too many connections",
+    "deadlock found when trying to get lock",
+    "lock wait timeout exceeded",
+    "database is locked",
+    "database table is locked",
 ];
 
 const MAX_REASON_CHARACTERS: usize = 2000;
@@ -190,11 +196,9 @@ pub fn retry_later(seconds: u64, reason: impl Into<String>) -> laravel::Error {
 /// The error a step returns to carry on from its saved progress after `seconds`, without spending
 /// an attempt.
 pub fn continue_later(seconds: u64) -> laravel::Error {
-    Throttled {
-        seconds,
-        message: "Continuing from saved progress.".to_owned(),
-    }
-    .into()
+    Throttled::new(seconds)
+        .with_message("Continuing from saved progress.")
+        .into()
 }
 
 /// Whether a failure hook was reached because the step ran past its time limit.
@@ -213,17 +217,64 @@ fn sql_state(database: &sqlx::Error) -> Option<String> {
         .and_then(|error| error.code().map(|code| code.into_owned()))
 }
 
-/// A database error that passes on its own. A connection that broke under the client has no
-/// SQLSTATE in this driver, where PHP's reports 08006, so a lost connection counts as well.
+/// A database error that passes on its own across PostgreSQL, MySQL/MariaDB and SQLite: deadlocks,
+/// serialization conflicts, lock timeouts, lost connections and server restarts.
 pub fn is_passing_database_error(error: &laravel::Error) -> bool {
-    let Some(database) = error.downcast_ref::<sqlx::Error>() else {
+    let Some(database) = find_sqlx_error(error) else {
         return false;
     };
-    if sql_state(database).is_some_and(|state| RETRYABLE_SQL_STATES.contains(&state.as_str()))
-        || laravel::db::is_lost_connection(error)
+    if laravel::db::is_lost_connection(error) {
+        return true;
+    }
+    if let sqlx::Error::Io(io) = database
+        && matches!(
+            io.kind(),
+            std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::NotConnected
+        )
     {
         return true;
     }
+    #[cfg(feature = "sqlite")]
+    if let Some(sqlite) = database
+        .as_database_error()
+        .and_then(|err| err.try_downcast_ref::<sqlx::sqlite::SqliteError>())
+        && sqlite
+            .code()
+            .and_then(|code| code.parse::<u32>().ok())
+            .is_some_and(|numeric| matches!(numeric & 0xff, 5 | 6))
+    {
+        return true;
+    }
+    if let Some(code) = sql_state(database) {
+        if RETRYABLE_SQL_STATES.contains(&code.as_str())
+            || code.starts_with("08")
+            || matches!(
+                code.as_str(),
+                "25006" | "25P03" | "55P03" | "57014" | "57P05" | "1020" | "1040" | "1205" | "1213" | "4031"
+            )
+        {
+            return true;
+        }
+        // SQLite busy/locked codes are 1-3 digit numbers (5, 6, 261, 262, 517, 518, 773).
+        // Restricting length prevents 5-char SQLSTATEs (e.g. 42501, 22021) and 4-digit MySQL codes
+        // from colliding with `numeric & 0xff in 5 | 6`.
+        if code.len() <= 3 && code.parse::<u32>().is_ok_and(|numeric| matches!(numeric & 0xff, 5 | 6)) {
+            return true;
+        }
+    }
+    #[cfg(feature = "mysql")]
+    if let Some(mysql) = database
+        .as_database_error()
+        .and_then(|err| err.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
+        && matches!(mysql.number(), 1020 | 1040 | 1205 | 1213 | 4031)
+    {
+        return true;
+    }
+
     let message = database.to_string().to_lowercase();
 
     RETRYABLE_SQL_MESSAGES
@@ -231,12 +282,27 @@ pub fn is_passing_database_error(error: &laravel::Error) -> bool {
         .any(|known| message.contains(&known.to_lowercase()))
 }
 
-/// A database error no retry can fix.
+/// A database error no retry can fix across PostgreSQL, MySQL/MariaDB and SQLite.
 pub fn is_permanent_database_error(error: &laravel::Error) -> bool {
-    error
-        .downcast_ref::<sqlx::Error>()
-        .and_then(sql_state)
-        .is_some_and(|state| PERMANENT_SQL_STATES.contains(&state.as_str()))
+    let Some(database) = find_sqlx_error(error) else {
+        return false;
+    };
+    if let Some(db_error) = database.as_database_error()
+        && matches!(
+            db_error.kind(),
+            ErrorKind::UniqueViolation
+                | ErrorKind::ForeignKeyViolation
+                | ErrorKind::NotNullViolation
+                | ErrorKind::CheckViolation
+        )
+    {
+        return true;
+    }
+
+    sql_state(database).is_some_and(|state| {
+        PERMANENT_SQL_STATES.contains(&state.as_str())
+            || matches!(state.as_str(), "23000" | "42S02" | "42S22" | "42000" | "1")
+    })
 }
 
 /// The reason saved on a failed step: the error's message, or a plain word when it has none. The

@@ -1,7 +1,7 @@
 //! Port of tests/Feature/PackageMigrationsTest.php. The Rust crate ships one forward-only migration,
 //! so the PHP upgrade and rollback steps map to checks on the installed schema (see PARITY.md).
 
-use laravel::db;
+use laravel::db::{self, Driver};
 use laravel::queue;
 use laravel::testing::prelude::*;
 use scarlett::{SubjectSlot, Workflow};
@@ -20,13 +20,34 @@ async fn applied_migrations() -> Vec<String> {
 async fn loads_the_package_migration_through_the_provider_and_makes_repeated_migrate_a_no_op(
     app: Application,
 ) -> laravel::Result<()> {
-    let columns = db::query!(
-        "SELECT column_name FROM information_schema.columns
-         WHERE table_schema = current_schema() AND table_name = 'scarlett_steps'
-           AND column_name IN ('execution', 'not_before', 'started_at', 'finished_at') ORDER BY column_name"
-    )
-    .select_as::<String>()
-    .await?;
+    let columns = match db::default_connection()?.driver() {
+        Driver::Postgres => {
+            db::query!(
+                "SELECT column_name FROM information_schema.columns
+                 WHERE table_schema = current_schema() AND table_name = 'scarlett_steps'
+                   AND column_name IN ('execution', 'not_before', 'started_at', 'finished_at') ORDER BY column_name"
+            )
+            .select_as::<String>()
+            .await?
+        }
+        Driver::MySql | Driver::MariaDb => {
+            db::query!(
+                "SELECT column_name FROM information_schema.columns
+                 WHERE table_schema = DATABASE() AND table_name = 'scarlett_steps'
+                   AND column_name IN ('execution', 'not_before', 'started_at', 'finished_at') ORDER BY column_name"
+            )
+            .select_as::<String>()
+            .await?
+        }
+        Driver::Sqlite => {
+            db::query!(
+                "SELECT name FROM pragma_table_info('scarlett_steps')
+                 WHERE name IN ('execution', 'not_before', 'started_at', 'finished_at') ORDER BY name"
+            )
+            .select_as::<String>()
+            .await?
+        }
+    };
     assert_eq!(columns, vec!["execution", "finished_at", "not_before", "started_at"]);
 
     let migrations = applied_migrations().await;
@@ -116,20 +137,46 @@ async fn adds_query_indexes_on_fresh_installs_and_finds_slots_of_very_long_subje
         ),
     ]);
 
-    let installed: BTreeMap<String, String> = db::query!(
-        "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = current_schema() AND tablename LIKE 'scarlett_%'"
-    )
-    .select_as::<(String, String)>()
-    .await?
-    .into_iter()
-    .collect();
+    match db::default_connection()?.driver() {
+        Driver::Postgres => {
+            let installed: BTreeMap<String, String> = db::query!(
+                "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = current_schema() AND tablename LIKE 'scarlett_%'"
+            )
+            .select_as::<(String, String)>()
+            .await?
+            .into_iter()
+            .collect();
 
-    for (name, definition) in expected {
-        assert_eq!(
-            installed.get(name).map(String::as_str),
-            Some(format!("CREATE INDEX {name} {definition}").as_str()),
-            "{name}"
-        );
+            for (name, definition) in &expected {
+                assert_eq!(
+                    installed.get(*name).map(String::as_str),
+                    Some(format!("CREATE INDEX {name} {definition}").as_str()),
+                    "{name}"
+                );
+            }
+        }
+        Driver::MySql | Driver::MariaDb => {
+            let installed: Vec<String> = db::query!(
+                "SELECT DISTINCT index_name FROM information_schema.statistics
+                 WHERE table_schema = DATABASE() AND table_name LIKE 'scarlett_%'"
+            )
+            .select_as::<String>()
+            .await?;
+
+            for name in expected.keys() {
+                assert!(installed.iter().any(|found| found == name), "missing index {name}");
+            }
+        }
+        Driver::Sqlite => {
+            let installed: Vec<String> =
+                db::query!("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name LIKE 'scarlett_%'")
+                    .select_as::<String>()
+                    .await?;
+
+            for name in expected.keys() {
+                assert!(installed.iter().any(|found| found == name), "missing index {name}");
+            }
+        }
     }
 
     let _queue = queue::fake();

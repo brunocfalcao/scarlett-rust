@@ -81,6 +81,16 @@ async fn isolates_stress_workers_from_ambient_database_urls_and_queue_routing(ap
         Some("unconfigured-test-queue")
     );
     assert_eq!(support::lab().await.stress.busy_timeout_ms, 7000);
+    // Confirm worker environments replace ambient database URLs and queue routing outright.
+    let worker_env = stress::worker_environment("postgres://127.0.0.1/scarlett_rust_stress_isolated", "stress-q", 7000);
+    assert_eq!(
+        worker_env.get("DATABASE_URL").map(String::as_str),
+        Some("postgres://127.0.0.1/scarlett_rust_stress_isolated")
+    );
+    assert_eq!(
+        worker_env.get("SCARLETT_QUEUE_CONNECTION").map(String::as_str),
+        Some("database")
+    );
 
     Ok(())
 }

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use laravel::db::sqlx;
 
 /// A rule of the engine was broken by the caller: a malformed workflow, an invalid option, a rejected
@@ -19,20 +21,57 @@ pub struct TransitionNotAllowed {
     pub to: String,
 }
 
-/// A step asks to run again later without spending an attempt.
+/// A step or hook panicked while running. Treated as terminal during step construction so a broken
+/// `build` fails fast instead of spending retries.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct StepPanicked(pub String);
+
+/// A step asks to run again later without spending an attempt.
+#[derive(Debug, Clone, thiserror::Error)]
 #[error("{message}")]
 pub struct Throttled {
     pub seconds: u64,
     pub message: String,
+    pub code: Option<i64>,
+    #[source]
+    source: Option<Arc<dyn std::error::Error + Send + Sync>>,
 }
+
+impl PartialEq for Throttled {
+    fn eq(&self, other: &Self) -> bool {
+        self.seconds == other.seconds && self.message == other.message && self.code == other.code
+    }
+}
+
+impl Eq for Throttled {}
 
 impl Throttled {
     pub fn new(seconds: u64) -> Self {
         Self {
             seconds,
             message: "Work temporarily throttled.".to_owned(),
+            code: None,
+            source: None,
         }
+    }
+
+    pub fn with_message(mut self, message: impl Into<String>) -> Self {
+        self.message = message.into();
+        self
+    }
+
+    pub fn with_code(mut self, code: i64) -> Self {
+        self.code = Some(code);
+        self
+    }
+
+    pub fn with_source<E>(mut self, source: E) -> Self
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        self.source = Some(Arc::new(source));
+        self
     }
 }
 
@@ -72,8 +111,13 @@ pub(crate) fn logic(message: impl Into<String>) -> laravel::Error {
     LogicError(message.into()).into()
 }
 
+/// Locate a `sqlx::Error` anywhere in the error chain, including wrapped errors.
+pub(crate) fn find_sqlx_error(error: &laravel::Error) -> Option<&sqlx::Error> {
+    error.chain().find_map(|cause| cause.downcast_ref::<sqlx::Error>())
+}
+
 pub(crate) fn sqlstate(error: &laravel::Error) -> Option<String> {
-    match error.downcast_ref::<sqlx::Error>() {
+    match find_sqlx_error(error) {
         Some(sqlx::Error::Database(database)) => database.code().map(|code| code.into_owned()),
         _ => None,
     }
@@ -82,11 +126,11 @@ pub(crate) fn sqlstate(error: &laravel::Error) -> Option<String> {
 /// The text stored on a step for an error. Database errors keep only their SQLSTATE, because their
 /// messages can carry row data; the full error goes to the application log.
 pub fn describe(error: &laravel::Error) -> String {
-    if error.downcast_ref::<sqlx::Error>().is_none() {
+    if find_sqlx_error(error).is_none() {
         return error.to_string();
     }
 
-    tracing::error!(error = %error, "Scarlett database error");
+    tracing::error!(error = format_args!("{error:#}"), "Scarlett database error");
 
     match sqlstate(error) {
         Some(state) if !state.is_empty() && state != "0" => {
@@ -96,13 +140,10 @@ pub fn describe(error: &laravel::Error) -> String {
     }
 }
 
-/// Deadlocks, serialization failures and lost connections: the write may succeed when tried again.
+/// Deadlocks, serialization failures, lock timeouts and lost connections: the write may succeed when
+/// tried again.
 pub(crate) fn is_passing_database_error(error: &laravel::Error) -> bool {
-    if error.downcast_ref::<sqlx::Error>().is_none() {
-        return false;
-    }
-
-    laravel::db::is_lost_connection(error) || matches!(sqlstate(error).as_deref(), Some("40001" | "40P01"))
+    crate::policy::is_passing_database_error(error)
 }
 
 pub(crate) fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {

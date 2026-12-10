@@ -58,7 +58,7 @@ async fn verifies_more_than_one_workflow_page_without_loading_every_workflow_at_
     db::listen(move |query| {
         log.lock()
             .unwrap()
-            .push((query.sql.to_lowercase(), query.bindings.len()));
+            .push((query.sql.to_lowercase().replace(['"', '`'], ""), query.bindings.len()));
     });
 
     let result = stress::verify_outcomes(
@@ -94,11 +94,44 @@ async fn verifies_more_than_one_workflow_page_without_loading_every_workflow_at_
     Ok(())
 }
 
+fn shell_worker(mode: &str) -> Process {
+    #[cfg(unix)]
+    {
+        let script = match mode {
+            "sleep5" => "exec sleep 5",
+            "requested" => "echo ready; exec sleep 20",
+            "crash" => "exit 7",
+            _ => "trap 'exit 7' TERM; echo ready; while :; do sleep 0.05; done",
+        };
+        Process::new(["sh", "-c", script])
+    }
+
+    #[cfg(windows)]
+    {
+        match mode {
+            "sleep5" => Process::new(["powershell", "-NoProfile", "-Command", "Start-Sleep -Seconds 5"]),
+            "requested" => Process::new([
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "Write-Output ready; Start-Sleep -Seconds 20",
+            ]),
+            "crash" => Process::new(["cmd", "/C", "exit 7"]),
+            _ => Process::new([
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "Write-Output ready; Start-Sleep -Milliseconds 150; exit 7",
+            ]),
+        }
+    }
+}
+
 #[laravel::test(app = crate::support::create)]
 async fn fails_fast_with_worker_index_and_exit_details_when_a_worker_crashes(_app: Application) -> laravel::Result<()> {
     workflow_with_status("running").await?;
-    let slow = Process::new(["sh", "-c", "exec sleep 5"]).forever().start()?;
-    let failed = Process::new(["sh", "-c", "exit 7"]).forever().start()?;
+    let slow = shell_worker("sleep5").forever().start()?;
+    let failed = shell_worker("crash").forever().start()?;
     let started = Instant::now();
 
     let error = stress::run_workers(vec![slow, failed], 5)
@@ -116,12 +149,7 @@ async fn fails_fast_with_worker_index_and_exit_details_when_a_worker_crashes(_ap
 
 async fn accepts_only_requested_termination_after_workflows_complete(mode: &str) -> laravel::Result<()> {
     let flow = workflow_with_status("completed").await?;
-    let script = match mode {
-        "requested" => "echo ready; exec sleep 20",
-        "crash" => "exit 7",
-        _ => "trap 'exit 7' TERM; echo ready; while :; do sleep 0.05; done",
-    };
-    let mut worker = Process::new(["sh", "-c", script]).forever().start()?;
+    let mut worker = shell_worker(mode).forever().start()?;
     if mode != "crash" {
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         let mut seen = String::new();
@@ -136,6 +164,14 @@ async fn accepts_only_requested_termination_after_workflows_complete(mode: &str)
             .await;
         }
         assert!(worker.running());
+        // On Windows, `RunningProcess::stop` hard-terminates a live child, so for `shutdown-error`
+        // wait until the child finishes its failing exit right after reporting ready.
+        if cfg!(windows) && mode == "shutdown-error" {
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            while worker.running() && Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
     } else {
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         while worker.running() && Instant::now() < deadline {
@@ -149,6 +185,7 @@ async fn accepts_only_requested_termination_after_workflows_complete(mode: &str)
     if mode == "requested" {
         let results = outcome?;
         assert_eq!(results.len(), 1);
+        #[cfg(unix)]
         assert_eq!(
             results[0].exit_code(),
             None,

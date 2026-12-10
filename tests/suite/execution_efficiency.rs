@@ -1,7 +1,7 @@
 //! Port of tests/Feature/ExecutionEfficiencyTest.php. Query shapes are read from the statements the
 //! application sends.
 
-use laravel::db;
+use laravel::db::{self, Driver};
 use laravel::queue;
 use laravel::str;
 use laravel::testing::prelude::*;
@@ -33,14 +33,24 @@ async fn does_not_reload_sibling_steps_for_a_heartbeat_or_guarded_consumer_write
     let attempt = first.attempt.unwrap();
     scarlett.claim(first.id, attempt).await?;
 
+    let driver = db::default_connection()?.driver();
     let one_step_only = |statements: &[String]| {
         let reads = mentioning(statements, "from scarlett_steps");
         assert_eq!(reads.len(), 2, "{reads:?}");
-        assert_eq!(reads[0], "select workflow_id from scarlett_steps where id = $1");
-        assert_eq!(
-            reads[1],
-            "select * from scarlett_steps where id = $1 and workflow_id = $2 for update"
+        assert!(
+            reads[0].starts_with("select workflow_id from scarlett_steps where id = "),
+            "{}",
+            reads[0]
         );
+        assert!(
+            reads[1].starts_with("select * from scarlett_steps where (id = ")
+                || reads[1].starts_with("select * from scarlett_steps where id = "),
+            "{}",
+            reads[1]
+        );
+        if driver != Driver::Sqlite {
+            assert!(reads[1].ends_with("for update"), "{}", reads[1]);
+        }
     };
 
     log.start();
@@ -90,16 +100,37 @@ async fn restricts_recovery_candidates_to_indexed_active_states(_app: Applicatio
     assert!(scans[0].contains("w.status = 'running'"), "{}", scans[0]);
     assert!(!scans[0].contains("completed"), "{}", scans[0]);
 
-    let state_index = db::query!(
-        "SELECT indexdef FROM pg_indexes
-         WHERE schemaname = current_schema() AND tablename = 'scarlett_steps' AND indexname = 'scarlett_steps_state_index'"
-    )
-    .select_one_as::<String>()
-    .await?;
-    assert_eq!(
-        state_index.as_deref(),
-        Some("CREATE INDEX scarlett_steps_state_index ON public.scarlett_steps USING btree (state)")
-    );
+    match db::default_connection()?.driver() {
+        Driver::Postgres => {
+            let state_index = db::query!(
+                "SELECT indexdef FROM pg_indexes
+                 WHERE schemaname = current_schema() AND tablename = 'scarlett_steps' AND indexname = 'scarlett_steps_state_index'"
+            )
+            .select_one_as::<String>()
+            .await?;
+            assert_eq!(
+                state_index.as_deref(),
+                Some("CREATE INDEX scarlett_steps_state_index ON public.scarlett_steps USING btree (state)")
+            );
+        }
+        Driver::MySql | Driver::MariaDb => {
+            let count = db::query!(
+                "SELECT count(*) FROM information_schema.statistics
+                 WHERE table_schema = DATABASE() AND table_name = 'scarlett_steps' AND index_name = 'scarlett_steps_state_index'"
+            )
+            .select_one_as::<i64>()
+            .await?;
+            assert_eq!(count, Some(1));
+        }
+        Driver::Sqlite => {
+            let found = db::query!(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'scarlett_steps' AND name = 'scarlett_steps_state_index'"
+            )
+            .select_one_as::<String>()
+            .await?;
+            assert_eq!(found.as_deref(), Some("scarlett_steps_state_index"));
+        }
+    }
     assert_eq!(status_of(flow.id).await, "completed");
 
     Ok(())

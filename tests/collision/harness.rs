@@ -1,10 +1,10 @@
 use std::future::Future;
-use std::process::Command;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
-use laravel::db;
+use laravel::db::sqlx::Connection as _;
+use laravel::db::{self, sqlx};
 use laravel::str::Uuid;
 use laravel::task;
 use laravel::testing::prelude::*;
@@ -22,18 +22,22 @@ static DATABASE_URL: LazyLock<String> = LazyLock::new(|| {
     let base = std::env::var("DATABASE_URL").expect("DATABASE_URL must point at a PostgreSQL server");
     let base = base.split('?').next().unwrap_or_default().to_owned();
     let (server, _) = base.rsplit_once('/').expect("DATABASE_URL must name a database");
+    let admin = format!("{server}/postgres");
 
     // The database may exist from an earlier run; only a missing server is an error, and the first
     // query reports that.
-    for binary in ["createdb", "/opt/homebrew/bin/createdb"] {
-        let created = Command::new(binary)
-            .arg(format!("--maintenance-db={server}/postgres"))
-            .arg(DATABASE)
-            .output();
-        if created.is_ok() {
-            break;
+    let _ = std::thread::spawn(move || {
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            rt.block_on(async move {
+                if let Ok(mut conn) = sqlx::PgConnection::connect(&admin).await {
+                    let _ = sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {DATABASE}")))
+                        .execute(&mut conn)
+                        .await;
+                }
+            });
         }
-    }
+    })
+    .join();
 
     format!("{server}/{DATABASE}")
 });

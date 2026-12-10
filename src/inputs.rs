@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use laravel::db;
+use laravel::db::{self, col};
 use serde_json::{Map, Value};
 
 use crate::error::{RecordNotFound, invalid};
@@ -54,12 +54,12 @@ async fn result_sources(
         return Ok(HashMap::new());
     }
 
-    let workflow_id = step.workflow_id;
-    let rows = db::query!(
-        "SELECT key, has_result, result FROM scarlett_steps WHERE workflow_id = {workflow_id} AND key IN ({...keys})"
-    )
-    .select_as::<(String, bool, Option<Value>)>()
-    .await?;
+    let keys: Vec<String> = keys.into_iter().map(str::to_owned).collect();
+    let rows: Vec<(String, bool, Option<Value>)> = db::table("scarlett_steps")
+        .select(["key", "has_result", "result"])
+        .filter(col("workflow_id").eq(step.workflow_id) & col("key").is_in(keys))
+        .get()
+        .await?;
 
     Ok(rows
         .into_iter()

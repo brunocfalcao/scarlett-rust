@@ -10,12 +10,17 @@ use super::quote;
 
 pub fn routes(route: &mut Router) {
     route.get("/", home);
+    route.get("/up", up);
     route.post("/examples", store);
     route.get("/examples/{workflow}", show);
 }
 
 async fn home() -> Json<Value> {
     Json(json!({ "application": "Scarlett test host", "tests_ui": "Pending design" }))
+}
+
+async fn up() -> StatusCode {
+    StatusCode::OK
 }
 
 async fn store(Json(input): Json<Value>) -> laravel::Result<(StatusCode, Json<Value>)> {
@@ -47,7 +52,7 @@ fn subtotal(lab: &LabConfig, input: &Value) -> laravel::Result<Result<i64, &'sta
             return Ok(Err("The subtotal field is required."));
         }
         Some(Value::Number(number)) => number.as_i64(),
-        Some(Value::String(text)) => text.parse::<i64>().ok(),
+        Some(Value::String(text)) => text.trim().parse::<i64>().ok(),
         Some(_) => None,
     };
     let Some(subtotal) = subtotal else {

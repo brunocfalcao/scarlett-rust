@@ -412,24 +412,59 @@ impl Step for ObservedStress {
     async fn handle(&mut self, _context: &Context) -> laravel::Result<Outcome> {
         tokio::time::sleep(Duration::from_millis(1800)).await;
 
-        let parent = std::os::unix::process::parent_id();
         let queue = std::env::var("SCARLETT_QUEUE").unwrap_or_default();
         let own_queue = format!("--queue={queue}");
-        let listing = std::process::Command::new("ps")
-            .args(["-axo", "ppid=,command="])
-            .output()?;
-        let workers = String::from_utf8_lossy(&listing.stdout)
-            .lines()
-            .filter_map(|line| line.trim().split_once(char::is_whitespace))
-            .filter(|(ppid, command)| {
-                ppid.parse() == Ok(parent) && command.contains("queue:work database") && command.contains(&own_queue)
-            })
-            .count();
+        let workers = count_sibling_workers(&own_queue)?;
         fs::write(
             std::env::temp_dir().join(format!("scarlett-worker-observation-{queue}")),
             workers.to_string(),
         )?;
 
         Ok(Outcome::value(self.value.clone()))
+    }
+}
+
+fn count_sibling_workers(own_queue: &str) -> laravel::Result<usize> {
+    #[cfg(unix)]
+    {
+        let parent = std::env::var("SCARLETT_STRESS_PARENT_PID")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or_else(std::os::unix::process::parent_id);
+        let listing = std::process::Command::new("ps")
+            .args(["-axo", "ppid=,command="])
+            .output()?;
+        let count = String::from_utf8_lossy(&listing.stdout)
+            .lines()
+            .filter_map(|line| line.trim().split_once(char::is_whitespace))
+            .filter(|(ppid, command)| {
+                ppid.parse() == Ok(parent) && command.contains("queue:work database") && command.contains(own_queue)
+            })
+            .count();
+
+        Ok(count)
+    }
+
+    #[cfg(windows)]
+    {
+        let parent = std::env::var("SCARLETT_STRESS_PARENT_PID")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok());
+        let filter = match parent {
+            Some(pid) => format!("ParentProcessId = {pid}"),
+            None => "Name LIKE '%scarlett-host%'".to_owned(),
+        };
+        let script = format!(
+            "(Get-CimInstance Win32_Process -Filter \"{filter}\" | Where-Object {{ $_.CommandLine -like '*queue:work database*' -and $_.CommandLine -like '*{own_queue}*' }} | Measure-Object).Count"
+        );
+        let listing = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .output()?;
+        let count = String::from_utf8_lossy(&listing.stdout)
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(0);
+
+        Ok(count)
     }
 }

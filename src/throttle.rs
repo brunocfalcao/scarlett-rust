@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use laravel::db;
+use laravel::db::{self, col, values};
 use laravel::str::Uuid;
 use serde_json::{Value, json};
 
@@ -84,23 +84,35 @@ pub(crate) async fn reserve(step: &mut StepRecord, attempt: Uuid, limit: &RateLi
         return Ok(None);
     }
 
-    let empty = json!([]);
-    db::query!(
-        "INSERT INTO scarlett_throttles (id, grants, expires_at, max_requests, per_seconds)
-         VALUES ({id}, {empty}, 0, {limit.max_requests}, {limit.per_seconds})
-         ON CONFLICT (id) DO NOTHING"
-    )
-    .insert()
-    .await?;
+    let bucket: (Value, i64, i64, i64) = match db::table("scarlett_throttles")
+        .select(["grants", "expires_at", "max_requests", "per_seconds"])
+        .filter(col("id").eq(id.as_str()))
+        .lock_for_update()
+        .first()
+        .await?
+    {
+        Some(bucket) => bucket,
+        None => {
+            let empty = json!([]);
+            db::table("scarlett_throttles")
+                .insert_or_ignore(values! {
+                    id: id.as_str(),
+                    grants: empty,
+                    expires_at: 0_i64,
+                    max_requests: limit.max_requests,
+                    per_seconds: limit.per_seconds,
+                })
+                .await?;
 
-    let bucket = db::query!(
-        "SELECT grants, expires_at, max_requests, per_seconds FROM scarlett_throttles WHERE id = {id} FOR UPDATE"
-    )
-    .select_as::<(Value, i64, i64, i64)>()
-    .await?
-    .into_iter()
-    .next()
-    .ok_or_else(|| logic("The throttle bucket disappeared while it was being reserved."))?;
+            db::table("scarlett_throttles")
+                .select(["grants", "expires_at", "max_requests", "per_seconds"])
+                .filter(col("id").eq(id.as_str()))
+                .lock_for_update()
+                .first()
+                .await?
+                .ok_or_else(|| logic("The throttle bucket disappeared while it was being reserved."))?
+        }
+    };
     let (stored, expires_at, max_requests, per_seconds) = bucket;
 
     if !step.lease_is_live() {

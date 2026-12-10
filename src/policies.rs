@@ -1,6 +1,6 @@
 use crate::Scarlett;
 use crate::config::RetrySettings;
-use crate::error::{InvalidArgument, RecordNotFound};
+use crate::error::{InvalidArgument, RecordNotFound, StepPanicked};
 use crate::records::StepRecord;
 use crate::state::Phase;
 use crate::step::{Context, Decision};
@@ -92,11 +92,12 @@ impl Default for InputExceptionHandler {
 
 impl InputExceptionHandler {
     /// Terminal by default: an input that can never resolve, such as a source step that is missing
-    /// or produced no result, and a step type that is not registered.
+    /// or produced no result, a step type that is not registered, or a panic while building the step.
     pub fn new() -> Self {
         Self::retrying()
             .terminal::<InvalidArgument>()
             .terminal::<RecordNotFound>()
+            .terminal::<StepPanicked>()
     }
 
     /// Retries every input failure until the step's budget runs out.

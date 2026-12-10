@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+use laravel::db;
 use laravel::queue;
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
@@ -297,6 +298,7 @@ async fn resolves_several_result_inputs_beside_literals(app: Application) -> lar
     let _queue = queue::fake();
     app.freeze_second();
     let scarlett = local(None);
+    let log = QueryLog::install();
 
     let echo = |key: &str| Node::of::<Echo>(key).input("value", key);
     let flow = scarlett
@@ -310,13 +312,36 @@ async fn resolves_several_result_inputs_beside_literals(app: Application) -> lar
                 .input_from("b", "two")
                 .input_from("c", "three")
                 .input("d", json!({ "literal": [1, null] })),
+            Node::of::<Collect>("literal-only")
+                .stage(1)
+                .input("d", json!({ "literal": "only" })),
         ]))
         .await?;
     let id = flow.id;
 
-    for key in ["one", "two", "three", "join"] {
+    for key in ["one", "two", "three"] {
         run_step(&scarlett, id, key).await;
     }
+
+    // Resolving three FromResult bindings hits scarlett_steps exactly once with IN (...).
+    log.start();
+    run_step(&scarlett, id, "join").await;
+    let join_lookups: Vec<String> = log
+        .stop()
+        .into_iter()
+        .filter(|sql| sql.starts_with("select key, has_result, result from scarlett_steps"))
+        .collect();
+    assert_eq!(join_lookups.len(), 1, "{join_lookups:?}");
+
+    // Resolving only literal inputs issues zero result-source lookups.
+    log.start();
+    run_step(&scarlett, id, "literal-only").await;
+    let literal_lookups: Vec<String> = log
+        .stop()
+        .into_iter()
+        .filter(|sql| sql.starts_with("select key, has_result, result from scarlett_steps"))
+        .collect();
+    assert_eq!(literal_lookups.len(), 0, "{literal_lookups:?}");
 
     assert_eq!(status_of(id).await, "completed");
     assert_eq!(
@@ -342,11 +367,11 @@ async fn fails_a_step_whose_result_source_is_missing_or_produced_nothing(app: Ap
         .await?;
     run_step(&scarlett, flow.id, "pending").await;
     let join = step(flow.id, "join").await;
-    ddl(format!(
-        "UPDATE scarlett_steps SET inputs = replace(inputs::text, '\"pending\"', '\"ghost\"')::json WHERE id = '{}'",
-        join.id
-    ))
-    .await;
+    let rewritten: Value = serde_json::from_str(&join.inputs.to_string().replace("\"pending\"", "\"ghost\""))?;
+    let join_id = join.id;
+    db::query!("UPDATE scarlett_steps SET inputs = {rewritten} WHERE id = {join_id}")
+        .update()
+        .await?;
     assert_ne!(step(flow.id, "join").await.inputs, join.inputs);
 
     run_step(&scarlett, flow.id, "join").await;

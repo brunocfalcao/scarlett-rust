@@ -218,5 +218,5 @@ pub async fn sibling_results<S: Step>(context: &Context) -> laravel::Result<Vec<
         }
     };
 
-    Ok(siblings.iter().map(result).collect())
+    Ok(siblings.iter().filter(|step| step.class == class).map(result).collect())
 }

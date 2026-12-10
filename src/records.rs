@@ -1,4 +1,4 @@
-use laravel::db;
+use laravel::db::{self, col};
 use laravel::str::Uuid;
 use laravel::time::Timestamp;
 use serde_json::Value;
@@ -32,19 +32,29 @@ impl WorkflowRecord {
     }
 
     pub(crate) async fn lock(id: Uuid) -> laravel::Result<Option<Self>> {
-        db::query!("SELECT * FROM scarlett_workflows WHERE id = {id} FOR UPDATE")
-            .select_one_as()
+        db::table("scarlett_workflows")
+            .filter(col("id").eq(id))
+            .lock_for_update()
+            .first()
             .await
     }
 
     /// The workflows of one subject, oldest first.
     pub async fn for_subject(subject_type: &str, subject_id: &str) -> laravel::Result<Vec<Self>> {
-        db::query!(
+        let rows: Vec<Self> = db::query!(
             "SELECT * FROM scarlett_workflows WHERE subject_type = {subject_type} AND subject_id = {subject_id}
              ORDER BY created_at, id"
         )
         .select_as()
-        .await
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .filter(|workflow| {
+                workflow.subject_type.as_deref() == Some(subject_type)
+                    && workflow.subject_id.as_deref() == Some(subject_id)
+            })
+            .collect())
     }
 
     pub async fn steps(&self) -> laravel::Result<Vec<StepRecord>> {
@@ -105,42 +115,49 @@ impl StepRecord {
 
     /// The steps of a workflow in the order they were defined.
     pub async fn for_workflow(workflow_id: Uuid) -> laravel::Result<Vec<Self>> {
-        db::query!("SELECT * FROM scarlett_steps WHERE workflow_id = {workflow_id} ORDER BY created_at, key")
-            .select_as()
+        db::table("scarlett_steps")
+            .filter(col("workflow_id").eq(workflow_id))
+            .order_by("created_at")
+            .order_by("key")
+            .get()
             .await
     }
 
     pub async fn by_key(workflow_id: Uuid, key: &str) -> laravel::Result<Option<Self>> {
-        db::query!("SELECT * FROM scarlett_steps WHERE workflow_id = {workflow_id} AND key = {key}")
-            .select_one_as()
+        db::table("scarlett_steps")
+            .filter(col("workflow_id").eq(workflow_id) & col("key").eq(key))
+            .first()
             .await
     }
 
     pub(crate) async fn lock(workflow_id: Uuid, id: Uuid) -> laravel::Result<Option<Self>> {
-        db::query!("SELECT * FROM scarlett_steps WHERE id = {id} AND workflow_id = {workflow_id} FOR UPDATE")
-            .select_one_as()
+        db::table("scarlett_steps")
+            .filter(col("id").eq(id) & col("workflow_id").eq(workflow_id))
+            .lock_for_update()
+            .first()
             .await
     }
 
     pub(crate) async fn lock_for_workflow(workflow_id: Uuid) -> laravel::Result<Vec<Self>> {
-        db::query!(
-            "SELECT * FROM scarlett_steps WHERE workflow_id = {workflow_id}
-             ORDER BY priority DESC, created_at, key FOR UPDATE"
-        )
-        .select_as()
-        .await
+        db::table("scarlett_steps")
+            .filter(col("workflow_id").eq(workflow_id))
+            .order_by(col("priority").desc())
+            .order_by("created_at")
+            .order_by("key")
+            .lock_for_update()
+            .get()
+            .await
     }
 
     pub(crate) async fn has_children(&self) -> laravel::Result<bool> {
-        let workflow_id = self.workflow_id;
-        let key = &self.key;
-        let found = db::query!(
-            "SELECT id FROM scarlett_steps WHERE workflow_id = {workflow_id} AND parent_key = {key} LIMIT 1 FOR UPDATE"
-        )
-        .select_as::<Uuid>()
-        .await?;
+        let found: Option<Uuid> = db::table("scarlett_steps")
+            .select(["id"])
+            .filter(col("workflow_id").eq(self.workflow_id) & col("parent_key").eq(self.key.as_str()))
+            .lock_for_update()
+            .first()
+            .await?;
 
-        Ok(!found.is_empty())
+        Ok(found.is_some())
     }
 
     pub fn next_failure_count(&self, verification: bool) -> i64 {
@@ -241,17 +258,21 @@ impl FailureRecord {
     }
 
     pub(crate) async fn lock(workflow_id: Uuid, id: Uuid) -> laravel::Result<Option<Self>> {
-        db::query!("SELECT * FROM scarlett_failures WHERE id = {id} AND workflow_id = {workflow_id} FOR UPDATE")
-            .select_one_as()
+        db::table("scarlett_failures")
+            .filter(col("id").eq(id) & col("workflow_id").eq(workflow_id))
+            .lock_for_update()
+            .first()
             .await
     }
 
     pub(crate) async fn lock_for_workflow(workflow_id: Uuid) -> laravel::Result<Vec<Self>> {
-        db::query!(
-            "SELECT * FROM scarlett_failures WHERE workflow_id = {workflow_id} ORDER BY created_at, id FOR UPDATE"
-        )
-        .select_as()
-        .await
+        db::table("scarlett_failures")
+            .filter(col("workflow_id").eq(workflow_id))
+            .order_by("created_at")
+            .order_by("id")
+            .lock_for_update()
+            .get()
+            .await
     }
 
     pub(crate) fn lease_is_live(&self) -> bool {

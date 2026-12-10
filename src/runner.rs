@@ -5,7 +5,7 @@ use laravel::str::Uuid;
 use serde_json::Value;
 
 use crate::Scarlett;
-use crate::error::{Throttled, describe, invalid, is_passing_database_error, panic_message};
+use crate::error::{StepPanicked, Throttled, describe, invalid, is_passing_database_error, panic_message};
 use crate::inputs;
 use crate::records::StepRecord;
 use crate::signature::{self, Invocation};
@@ -18,7 +18,7 @@ async fn guarded<T>(work: impl Future<Output = laravel::Result<T>>) -> laravel::
     AssertUnwindSafe(work)
         .catch_unwind()
         .await
-        .unwrap_or_else(|panic| Err(laravel::Error::msg(panic_message(panic))))
+        .unwrap_or_else(|panic| Err(StepPanicked(panic_message(panic)).into()))
 }
 
 /// Run one attempt of a step: claim it, act, save the result, verify, conclude. Every write checks
@@ -160,14 +160,15 @@ pub(crate) async fn run(scarlett: &Scarlett, step_id: Uuid, attempt: Uuid) -> la
 /// Returns `None` when the attempt lost the step along the way.
 async fn act(record: &StepRecord, context: &Context, step: &mut Instance) -> laravel::Result<Option<Decision>> {
     let inputs = inputs::resolve(record).await?;
-    if !signature::record(
-        &context.scarlett,
-        record.id,
-        context.attempt,
-        Invocation::Build,
-        signature::build_arguments(&inputs),
-    )
-    .await?
+    if !record.action_completed
+        && !signature::record(
+            &context.scarlett,
+            record.id,
+            context.attempt,
+            Invocation::Build,
+            signature::build_arguments(&inputs),
+        )
+        .await?
     {
         return Ok(None);
     }

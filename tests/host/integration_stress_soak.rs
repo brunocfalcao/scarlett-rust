@@ -87,8 +87,53 @@ fn redis_environment(server: &RedisServer) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Builds the PostgreSQL server URL from `SCARLETT_TEST_POSTGRES_*` overrides when any are set,
+/// or falls back to the suite's `DATABASE_URL` server.
+fn soak_database_url(name: &str) -> String {
+    let overrides = [
+        "SCARLETT_TEST_POSTGRES_HOST",
+        "SCARLETT_TEST_POSTGRES_PORT",
+        "SCARLETT_TEST_POSTGRES_USERNAME",
+        "SCARLETT_TEST_POSTGRES_PASSWORD",
+    ];
+    if overrides
+        .iter()
+        .any(|key| std::env::var(key).ok().is_some_and(|v| !v.is_empty()))
+    {
+        let server = soak_environment::database(&|key| std::env::var(key).ok())
+            .expect("the soak variables must describe a PostgreSQL server");
+        let auth = if server.password.is_empty() {
+            server.username
+        } else {
+            format!("{}:{}", server.username, server.password)
+        };
+        let base = format!("postgres://{auth}@{}:{}", server.host, server.port);
+        let db_name = name.to_owned();
+        let admin_url = format!("{base}/postgres");
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                use laravel::db::sqlx::{self, Connection as _};
+                let mut conn = sqlx::PgConnection::connect(&admin_url).await.expect("connect soak PG");
+                let _ = sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db_name}")))
+                    .execute(&mut conn)
+                    .await;
+            });
+        })
+        .join()
+        .unwrap();
+
+        format!("{base}/{name}")
+    } else {
+        support::create_database(name)
+    }
+}
+
 fn soak() -> Application {
-    let url = support::create_database(&support::unique("scarlett_rust_host_"));
+    let url = soak_database_url(&support::unique("scarlett_rust_host_"));
     let engine = ScarlettConfig {
         queue: support::unique("host-stress-"),
         ..ScarlettConfig::default()
@@ -303,9 +348,34 @@ async fn scenario(
     }
     assert_eq!(remaining, Some(0));
 
+    let mut stopped = Vec::with_capacity(workers.len());
     for worker in workers {
+        let was_running = worker.running();
         let result = worker.stop(2.seconds()).await?;
+        stopped.push((was_running, result));
+    }
+    for (was_running, result) in stopped {
+        assert!(
+            was_running,
+            "worker exited before stop: {}{}",
+            result.error_output(),
+            result.output()
+        );
+        #[cfg(unix)]
         assert!(result.successful(), "{}{}", result.error_output(), result.output());
+        #[cfg(not(unix))]
+        {
+            let combined = format!("{}{}", result.error_output(), result.output());
+            assert!(
+                result.successful() || result.exit_code() == Some(1),
+                "unexpected worker exit {:?}: {combined}",
+                result.exit_code()
+            );
+            assert!(
+                !combined.contains("panicked at") && !combined.contains("FAIL"),
+                "worker reported failure: {combined}"
+            );
+        }
     }
 
     assert_eq!(status_of(probe.id).await, "completed");
@@ -388,6 +458,20 @@ async fn scenario(
     Ok(())
 }
 
+struct SoakCleanup {
+    barrier: String,
+    retry_log: String,
+    cascade_log: String,
+}
+
+impl Drop for SoakCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.barrier);
+        let _ = std::fs::remove_file(&self.retry_log);
+        let _ = std::fs::remove_file(&self.cascade_log);
+    }
+}
+
 #[laravel::test(app = soak)]
 async fn drives_mixed_business_lifecycles_across_4_real_redis_workers_on_an_isolated_postgresql_database(
     app: Application,
@@ -406,15 +490,27 @@ async fn drives_mixed_business_lifecycles_across_4_real_redis_workers_on_an_isol
         temporary("scarlett-concurrency-"),
     );
     std::fs::create_dir(&barrier)?;
+    let _cleanup = SoakCleanup {
+        barrier: barrier.clone(),
+        retry_log: retry_log.clone(),
+        cascade_log: cascade_log.clone(),
+    };
 
-    let outcome = scenario(&isolated, &queue, &retry_log, &cascade_log, &barrier).await;
+    let outcome = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(scenario(
+        &isolated,
+        &queue,
+        &retry_log,
+        &cascade_log,
+        &barrier,
+    )))
+    .await;
 
     for suffix in ["", ":delayed", ":reserved", ":payloads", ":attempts", ":notify"] {
         let _ = redis::del(format!("queues:{{{queue}}}{suffix}")).await;
     }
-    let _ = std::fs::remove_dir_all(&barrier);
-    let _ = std::fs::remove_file(&retry_log);
-    let _ = std::fs::remove_file(&cascade_log);
 
-    outcome
+    match outcome {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }

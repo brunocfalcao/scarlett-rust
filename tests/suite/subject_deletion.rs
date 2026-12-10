@@ -27,6 +27,7 @@ fn record_statements() -> Arc<Mutex<Vec<String>>> {
             query
                 .sql
                 .to_lowercase()
+                .replace(['"', '`'], "")
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" "),
@@ -321,9 +322,12 @@ async fn delete_many(count: usize, subject_id: &'static str, expected_reads: usi
     assert_eq!(*reads_before_callback.lock().unwrap(), Some(expected_reads));
     let first_read = step_reads(&statements).into_iter().next().unwrap();
     assert!(
-        first_read.contains("order by workflow_id, id for update"),
+        first_read.contains("order by workflow_id asc, id asc") || first_read.contains("order by workflow_id, id"),
         "{first_read}"
     );
+    if !is_sqlite() {
+        assert!(first_read.ends_with("for update"), "{first_read}");
+    }
     for id in flows {
         assert!(WorkflowRecord::find(id).await?.is_none());
     }

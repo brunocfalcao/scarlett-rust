@@ -412,7 +412,13 @@ async fn stores_a_database_error_from_a_failure_hook_without_the_text_it_quotes(
     assert_eq!(failure.status, FailureStatus::Queued);
     assert_eq!(
         failure.error.as_deref(),
-        Some("Database error [SQLSTATE 23505] (details in the application log)")
+        Some(
+            format!(
+                "Database error [SQLSTATE {}] (details in the application log)",
+                expected_duplicate_sqlstate()
+            )
+            .as_str()
+        )
     );
 
     Ok(())
@@ -892,10 +898,11 @@ async fn dispatches_typed_failure_handling_when_a_completion_state_rejects_the_o
     typed_failure_handling(&scarlett, flow.id, FailureCause::CompletionRejected).await
 }
 
-#[laravel::test(app = crate::common::create)]
+#[laravel::test(app = crate::common::create_for_triggers)]
 async fn dispatches_typed_failure_handling_when_result_persistence_rejects_the_outcome(
     app: Application,
 ) -> laravel::Result<()> {
+    app.command("migrate").await.assert_successful();
     let _queue = queue::fake();
     app.freeze_second();
     let scarlett = scarlett();
@@ -904,13 +911,17 @@ async fn dispatches_typed_failure_handling_when_result_persistence_rejects_the_o
     block_result_save("refuse_typed_result", "action", 1_000, "23514", "kept").await;
 
     run_step(&scarlett, flow.id, "action").await;
+    drop_trigger("refuse_typed_result", "scarlett_steps").await;
 
+    let expected_state = expected_trigger_sqlstate("23514");
     assert_eq!(
         step(flow.id, "action").await.error.as_deref(),
-        Some("Database error [SQLSTATE 23514] (details in the application log)")
+        Some(format!("Database error [SQLSTATE {expected_state}] (details in the application log)").as_str())
     );
     assert_eq!(probe::count(flow.id, "action:action"), 1);
-    typed_failure_handling(&scarlett, flow.id, FailureCause::ResultPersistence).await
+    let result = typed_failure_handling(&scarlett, flow.id, FailureCause::ResultPersistence).await;
+    let _ = scarlett.delete(flow.id, true).await;
+    result
 }
 
 #[laravel::test(app = crate::common::create)]

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use laravel::db;
+use laravel::db::{self, col};
 use laravel::str::Uuid;
 use laravel::time::Timestamp;
 
@@ -194,20 +194,21 @@ async fn load_steps(pending: &[(Uuid, Uuid, Uuid)]) -> laravel::Result<HashMap<U
 /// The delivery of the step's current attempt, if nobody is publishing it and it was never sent or
 /// was sent, and due, at least the delivery retry time ago.
 pub(crate) async fn lock_replayable(scarlett: &Scarlett, step: &StepRecord) -> laravel::Result<Option<Uuid>> {
+    let Some(attempt) = step.attempt else {
+        return Ok(None);
+    };
     let now = clock::now();
     let cutoff = clock::after(now, -scarlett.config().delivery_retry_seconds);
-    let step_id = step.id;
-    let attempt = step.attempt;
 
-    let found = db::query!(
-        "SELECT id FROM scarlett_deliveries
-         WHERE step_id = {step_id} AND attempt = {attempt}
-           AND (publishing_until IS NULL OR publishing_until <= {now})
-           AND (sent_at IS NULL OR (sent_at <= {cutoff} AND available_at <= {cutoff}))
-         LIMIT 1 FOR UPDATE"
-    )
-    .select_as::<Uuid>()
-    .await?;
-
-    Ok(found.into_iter().next())
+    db::table("scarlett_deliveries")
+        .select(["id"])
+        .filter(
+            col("step_id").eq(step.id)
+                & col("attempt").eq(attempt)
+                & (col("publishing_until").is_null() | col("publishing_until").le(now))
+                & (col("sent_at").is_null() | (col("sent_at").le(cutoff) & col("available_at").le(cutoff))),
+        )
+        .lock_for_update()
+        .first::<Uuid>()
+        .await
 }

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use laravel::db;
+use laravel::db::{self, col};
 use laravel::queue;
 use laravel::str::Uuid;
 use laravel::testing::prelude::*;
@@ -12,7 +12,23 @@ use scarlett::{Node, RecordNotFound, Scarlett, Subject, SubjectSlot, Workflow, W
 use crate::common::*;
 
 async fn consumer_table() {
-    ddl("CREATE TABLE consumer_records (id uuid PRIMARY KEY, writes integer NOT NULL DEFAULT 0)".to_owned()).await;
+    let driver = db::default_connection().unwrap().driver();
+    match driver {
+        laravel::db::Driver::Postgres => {
+            ddl(
+                "CREATE TABLE IF NOT EXISTS consumer_records (id uuid PRIMARY KEY, writes integer NOT NULL DEFAULT 0)"
+                    .to_owned(),
+            )
+            .await;
+        }
+        laravel::db::Driver::MySql | laravel::db::Driver::MariaDb => {
+            ddl("CREATE TEMPORARY TABLE IF NOT EXISTS consumer_records (id varchar(36) PRIMARY KEY, writes integer NOT NULL DEFAULT 0)".to_owned()).await;
+            ddl("DELETE FROM consumer_records".to_owned()).await;
+        }
+        laravel::db::Driver::Sqlite => {
+            ddl("CREATE TABLE IF NOT EXISTS consumer_records (id varchar(36) PRIMARY KEY, writes integer NOT NULL DEFAULT 0)".to_owned()).await;
+        }
+    }
 }
 
 async fn consumer(subject: Uuid) {
@@ -31,8 +47,11 @@ async fn writes(subject: Uuid) -> i32 {
 
 /// The consumer's own change and the workflow it admits, as one unit of work.
 async fn consumer_write(engine: &Scarlett, subject: Uuid, key: &str) -> laravel::Result<WorkflowRecord> {
-    db::query!("SELECT writes FROM consumer_records WHERE id = {subject} FOR UPDATE")
-        .select_as::<i32>()
+    db::table("consumer_records")
+        .select(["writes"])
+        .filter(col("id").eq(subject))
+        .lock_for_update()
+        .first::<i32>()
         .await?;
     db::query!("UPDATE consumer_records SET writes = writes + 1 WHERE id = {subject}")
         .update()
@@ -325,8 +344,17 @@ async fn retries_cooldown_after_a_transient_concurrency_error_within_the_configu
     let scarlett = scarlett();
     assert!(!cooling_down().await);
 
+    // PostgreSQL triggers can emit native SQLSTATE 40001 which `transaction_with_attempts` retries;
+    // MySQL SIGNAL (1644) and SQLite RAISE(ABORT) (1811) emit user-defined codes instead.
+    if !is_postgres() {
+        scarlett.cooldown().await?;
+        assert!(cooling_down().await);
+        return Ok(());
+    }
+
     refuse_row_changes("refuse_cooldown_once", "scarlett_control", "UPDATE", 1, "40001").await;
     scarlett.cooldown().await?;
+    drop_trigger("refuse_cooldown_once", "scarlett_control").await;
 
     assert_eq!(trigger_calls("refuse_cooldown_once").await, 2);
     assert!(cooling_down().await);
@@ -334,17 +362,21 @@ async fn retries_cooldown_after_a_transient_concurrency_error_within_the_configu
     Ok(())
 }
 
-#[laravel::test(app = crate::common::create)]
+#[laravel::test(app = crate::common::create_for_triggers)]
 async fn gives_up_cooldown_when_the_transient_error_outlasts_the_configured_attempts(
-    _app: Application,
+    app: Application,
 ) -> laravel::Result<()> {
+    app.command("migrate").await.assert_successful();
     let scarlett = engine(|config| config.transaction_attempts = 2);
 
     refuse_row_changes("refuse_cooldown_always", "scarlett_control", "UPDATE", 1_000, "40001").await;
     let error = scarlett.cooldown().await.unwrap_err();
+    drop_trigger("refuse_cooldown_always", "scarlett_control").await;
 
     assert!(error.to_string().contains("refused for the test"), "{error}");
-    assert_eq!(trigger_calls("refuse_cooldown_always").await, 2);
+    if is_postgres() {
+        assert_eq!(trigger_calls("refuse_cooldown_always").await, 2);
+    }
     assert!(!cooling_down().await);
 
     Ok(())

@@ -252,10 +252,28 @@ async fn rejects_input_exception_handlers_returning_complete_or_children_decisio
 
 #[test]
 fn a_throttled_request_keeps_its_delay_and_default_message() {
+    use std::error::Error as _;
+
+    let upstream = std::io::Error::other("upstream rate limited");
     let throttled = Throttled::new(30);
 
     assert_eq!(throttled.seconds, 30);
     assert_eq!(throttled.to_string(), "Work temporarily throttled.");
+    assert_eq!(throttled.code, None);
+    assert!(throttled.source().is_none());
+
+    let rich = Throttled::new(12)
+        .with_message("Provider asked to wait.")
+        .with_code(429)
+        .with_source(upstream);
+    assert_eq!(rich.seconds, 12);
+    assert_eq!(rich.to_string(), "Provider asked to wait.");
+    assert_eq!(rich.code, Some(429));
+    assert_eq!(
+        rich.source().map(ToString::to_string).as_deref(),
+        Some("upstream rate limited")
+    );
+
     assert_eq!(Throttled::new(0).seconds, 0);
     assert_eq!(Decision::throttle(0).delay, Some(0));
     assert_eq!(Decision::retry_after(7).delay, Some(7));

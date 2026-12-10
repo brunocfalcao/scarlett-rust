@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use laravel::db;
+use laravel::db::{self, col, values};
 use laravel::str::Uuid;
 
 use crate::Scarlett;
@@ -35,20 +35,34 @@ where
         admission::lock_shared().await?;
 
         let id = slot.id();
-        db::query!(
-            "INSERT INTO scarlett_subject_slots (id, subject_type, subject_id, name, workflow_id)
-             VALUES ({id}, {slot.subject_type}, {slot.subject_id}, {slot.name}, NULL)
-             ON CONFLICT (id) DO NOTHING"
-        )
-        .insert()
-        .await?;
-
-        let current = db::query!("SELECT workflow_id FROM scarlett_subject_slots WHERE id = {id} FOR UPDATE")
-            .select_as::<Option<Uuid>>()
+        let current = match db::table("scarlett_subject_slots")
+            .select(["workflow_id"])
+            .filter(col("id").eq(id.as_str()))
+            .lock_for_update()
+            .first::<Option<Uuid>>()
             .await?
-            .into_iter()
-            .next()
-            .flatten();
+        {
+            Some(existing) => existing,
+            None => {
+                db::table("scarlett_subject_slots")
+                    .insert_or_ignore(values! {
+                        id: id.as_str(),
+                        subject_type: slot.subject_type.as_str(),
+                        subject_id: slot.subject_id.as_str(),
+                        name: slot.name.as_str(),
+                        workflow_id: Option::<Uuid>::None,
+                    })
+                    .await?;
+
+                db::table("scarlett_subject_slots")
+                    .select(["workflow_id"])
+                    .filter(col("id").eq(id.as_str()))
+                    .lock_for_update()
+                    .first::<Option<Uuid>>()
+                    .await?
+                    .flatten()
+            }
+        };
 
         let mut previous = match current {
             Some(workflow_id) => WorkflowRecord::lock(workflow_id).await?,
@@ -189,12 +203,20 @@ where
             }
         }
 
-        let slot_ids = db::query!(
-            "SELECT id FROM scarlett_subject_slots
-             WHERE subject_type = {subject.subject_type} AND subject_id = {subject.subject_id} FOR UPDATE"
-        )
-        .select_as::<String>()
-        .await?;
+        let slot_rows: Vec<(String, String, String)> = db::table("scarlett_subject_slots")
+            .select(["id", "subject_type", "subject_id"])
+            .filter(
+                col("subject_type").eq(subject.subject_type.as_str())
+                    & col("subject_id").eq(subject.subject_id.as_str()),
+            )
+            .lock_for_update()
+            .get()
+            .await?;
+        let slot_ids: Vec<String> = slot_rows
+            .into_iter()
+            .filter(|(_, subject_type, subject_id)| subject.matches(Some(subject_type), Some(subject_id)))
+            .map(|(id, _, _)| id)
+            .collect();
         if !slot_ids.is_empty() {
             db::query!("DELETE FROM scarlett_subject_slots WHERE id IN ({...slot_ids})")
                 .delete()
@@ -216,15 +238,20 @@ async fn lock_workflows(subjects: &[Subject]) -> laravel::Result<Vec<LockedWorkf
     let mut workflows: Vec<WorkflowRecord> = Vec::new();
 
     for subject in subjects {
-        let found: Vec<WorkflowRecord> = db::query!(
-            "SELECT * FROM scarlett_workflows
-             WHERE subject_type = {subject.subject_type} AND subject_id = {subject.subject_id}
-             ORDER BY id FOR UPDATE"
-        )
-        .select_as()
-        .await?;
+        let found: Vec<WorkflowRecord> = db::table("scarlett_workflows")
+            .filter(
+                col("subject_type").eq(subject.subject_type.as_str())
+                    & col("subject_id").eq(subject.subject_id.as_str()),
+            )
+            .order_by("id")
+            .lock_for_update()
+            .get()
+            .await?;
 
         for workflow in found {
+            if !subject.matches(workflow.subject_type.as_deref(), workflow.subject_id.as_deref()) {
+                continue;
+            }
             if !workflows.iter().any(|known| known.id == workflow.id) {
                 workflows.push(workflow);
             }
@@ -237,12 +264,13 @@ async fn lock_workflows(subjects: &[Subject]) -> laravel::Result<Vec<LockedWorkf
     let ids: Vec<Uuid> = workflows.iter().map(|workflow| workflow.id).collect();
     let mut steps_by_workflow: HashMap<Uuid, Vec<StepRecord>> = HashMap::new();
     for chunk in ids.chunks(STEP_LOCK_CHUNK_SIZE) {
-        let chunk = chunk.to_vec();
-        let steps: Vec<StepRecord> = db::query!(
-            "SELECT * FROM scarlett_steps WHERE workflow_id IN ({...chunk}) ORDER BY workflow_id, id FOR UPDATE"
-        )
-        .select_as()
-        .await?;
+        let steps: Vec<StepRecord> = db::table("scarlett_steps")
+            .filter(col("workflow_id").is_in(chunk.to_vec()))
+            .order_by("workflow_id")
+            .order_by("id")
+            .lock_for_update()
+            .get()
+            .await?;
 
         for step in steps {
             steps_by_workflow.entry(step.workflow_id).or_default().push(step);

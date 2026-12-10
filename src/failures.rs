@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 
 use futures_util::FutureExt;
-use laravel::db;
+use laravel::db::{self, values};
 use laravel::str::{self, Uuid};
 use serde_json::json;
 
@@ -10,7 +10,7 @@ use crate::Scarlett;
 use crate::clock;
 use crate::delivery::{self, Dispatch};
 use crate::engine;
-use crate::error::{describe, panic_message};
+use crate::error::{StepPanicked, describe, panic_message};
 use crate::inputs;
 use crate::records::{FailureRecord, StepRecord, WorkflowRecord};
 use crate::state::{FailureCause, FailureStatus};
@@ -45,13 +45,19 @@ pub(crate) async fn register(
         "metadata": workflow.metadata,
     });
 
-    db::query!(
-        "INSERT INTO scarlett_failures (id, workflow_id, step_id, cause, reason, status, snapshot, created_at, updated_at)
-         VALUES ({id}, {step.workflow_id}, {step.id}, {cause}, {reason}, {status}, {snapshot}, {now}, {now})
-         ON CONFLICT (step_id) DO NOTHING"
-    )
-    .insert()
-    .await?;
+    db::table("scarlett_failures")
+        .insert_or_ignore(values! {
+            id: id,
+            workflow_id: step.workflow_id,
+            step_id: step.id,
+            cause: cause,
+            reason: reason,
+            status: status,
+            snapshot: snapshot,
+            created_at: now,
+            updated_at: now,
+        })
+        .await?;
 
     Ok(())
 }
@@ -294,21 +300,80 @@ fn needs_recovery(scarlett: &Scarlett, failure: &FailureRecord) -> bool {
         })
 }
 
-pub(crate) async fn recovery_candidates(scarlett: &Scarlett, workflow_id: Option<Uuid>) -> laravel::Result<Vec<Uuid>> {
-    let unfinished: Vec<FailureRecord> = db::query!(
-        "SELECT * FROM scarlett_failures
-         WHERE status IN ('pending', 'queued', 'running')
-           AND ({workflow_id}::uuid IS NULL OR workflow_id = {workflow_id})
-         ORDER BY id"
-    )
-    .select_as()
-    .await?;
+pub(crate) async fn has_recovery_candidate(scarlett: &Scarlett, workflow_id: Option<Uuid>) -> laravel::Result<bool> {
+    Ok(!recovery_candidates_batch(scarlett, workflow_id, None, 1)
+        .await?
+        .is_empty())
+}
 
-    Ok(unfinished
-        .iter()
-        .filter(|failure| needs_recovery(scarlett, failure))
-        .map(|failure| failure.id)
-        .collect())
+pub(crate) async fn recovery_candidates_batch(
+    scarlett: &Scarlett,
+    workflow_id: Option<Uuid>,
+    after: Option<Uuid>,
+    limit: i64,
+) -> laravel::Result<Vec<Uuid>> {
+    let now = clock::now();
+    let cutoff = clock::after(now, -scarlett.config().delivery_retry_seconds);
+
+    match (workflow_id, after) {
+        (Some(workflow_id), Some(after)) => {
+            db::query!(
+                "SELECT id FROM scarlett_failures
+                 WHERE workflow_id = {workflow_id} AND id > {after}
+                   AND (
+                        (status = 'running' AND lease_until IS NOT NULL AND lease_until <= {now})
+                        OR (status = 'queued' AND available_at IS NOT NULL AND available_at <= {now}
+                            AND (publishing_until IS NULL OR publishing_until <= {now})
+                            AND (sent_at IS NULL OR (sent_at <= {cutoff} AND available_at <= {cutoff})))
+                   )
+                 ORDER BY id LIMIT {limit}"
+            )
+            .select_as::<Uuid>()
+            .await
+        }
+        (Some(workflow_id), None) => {
+            db::query!(
+                "SELECT id FROM scarlett_failures
+                 WHERE workflow_id = {workflow_id}
+                   AND (
+                        (status = 'running' AND lease_until IS NOT NULL AND lease_until <= {now})
+                        OR (status = 'queued' AND available_at IS NOT NULL AND available_at <= {now}
+                            AND (publishing_until IS NULL OR publishing_until <= {now})
+                            AND (sent_at IS NULL OR (sent_at <= {cutoff} AND available_at <= {cutoff})))
+                   )
+                 ORDER BY id LIMIT {limit}"
+            )
+            .select_as::<Uuid>()
+            .await
+        }
+        (None, Some(after)) => {
+            db::query!(
+                "SELECT id FROM scarlett_failures
+                 WHERE id > {after}
+                   AND (
+                        (status = 'running' AND lease_until IS NOT NULL AND lease_until <= {now})
+                        OR (status = 'queued' AND available_at IS NOT NULL AND available_at <= {now}
+                            AND (publishing_until IS NULL OR publishing_until <= {now})
+                            AND (sent_at IS NULL OR (sent_at <= {cutoff} AND available_at <= {cutoff})))
+                   )
+                 ORDER BY id LIMIT {limit}"
+            )
+            .select_as::<Uuid>()
+            .await
+        }
+        (None, None) => {
+            db::query!(
+                "SELECT id FROM scarlett_failures
+                 WHERE (status = 'running' AND lease_until IS NOT NULL AND lease_until <= {now})
+                    OR (status = 'queued' AND available_at IS NOT NULL AND available_at <= {now}
+                        AND (publishing_until IS NULL OR publishing_until <= {now})
+                        AND (sent_at IS NULL OR (sent_at <= {cutoff} AND available_at <= {cutoff})))
+                 ORDER BY id LIMIT {limit}"
+            )
+            .select_as::<Uuid>()
+            .await
+        }
+    }
 }
 
 pub(crate) async fn claim(scarlett: &Scarlett, id: Uuid, attempt: Uuid) -> laravel::Result<Option<FailureRecord>> {
@@ -366,6 +431,25 @@ pub(crate) async fn flush(scarlett: &Scarlett, workflow_id: Uuid) {
     }
 }
 
+const OWNER_LOAD_CHUNK_SIZE: usize = 500;
+
+async fn load_owners(pending: &[FailureRecord]) -> laravel::Result<HashMap<Uuid, StepRecord>> {
+    let mut ids: Vec<Uuid> = pending.iter().map(|failure| failure.step_id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+
+    let mut steps = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(OWNER_LOAD_CHUNK_SIZE) {
+        let chunk = chunk.to_vec();
+        let rows = db::query!("SELECT * FROM scarlett_steps WHERE id IN ({...chunk})")
+            .select_as::<StepRecord>()
+            .await?;
+        steps.extend(rows.into_iter().map(|step| (step.id, step)));
+    }
+
+    Ok(steps)
+}
+
 async fn publish(scarlett: &Scarlett, workflow_id: Uuid) -> laravel::Result<()> {
     let pending: Vec<FailureRecord> = db::query!(
         "SELECT * FROM scarlett_failures
@@ -376,12 +460,15 @@ async fn publish(scarlett: &Scarlett, workflow_id: Uuid) -> laravel::Result<()> 
     .await?;
 
     let config = scarlett.config();
+    let owners = load_owners(&pending).await?;
 
     for failure in pending {
         let (Some(attempt), Some(available_at)) = (failure.attempt, failure.available_at) else {
             continue;
         };
-        let step = owner(&failure).await?;
+        let step = owners
+            .get(&failure.step_id)
+            .ok_or_else(|| laravel::Error::msg(format!("Failure {} has no owner step.", failure.id)))?;
         let id = failure.id;
         let now = clock::now();
         let lease = clock::after(now, config.delivery_retry_seconds);
@@ -453,7 +540,7 @@ pub(crate) async fn run(scarlett: &Scarlett, id: Uuid, attempt: Uuid) -> laravel
     let handled = AssertUnwindSafe(handle(scarlett, &record, &context))
         .catch_unwind()
         .await
-        .unwrap_or_else(|panic| Err(laravel::Error::msg(panic_message(panic))));
+        .unwrap_or_else(|panic| Err(StepPanicked(panic_message(panic)).into()));
 
     match handled {
         Ok(true) => {
@@ -490,9 +577,12 @@ async fn handle(scarlett: &Scarlett, record: &FailureRecord, context: &Context) 
                 return Ok(false);
             }
 
-            match step_type.map(|step_type| (step_type.build)(&resolved, context)) {
-                Some(Ok(built)) => instance = Some(built),
-                Some(Err(error)) => preparation_error = Some(error.to_string()),
+            match step_type
+                .map(|step_type| std::panic::catch_unwind(AssertUnwindSafe(|| (step_type.build)(&resolved, context))))
+            {
+                Some(Ok(Ok(built))) => instance = Some(built),
+                Some(Ok(Err(error))) => preparation_error = Some(error.to_string()),
+                Some(Err(panic)) => preparation_error = Some(panic_message(panic)),
                 None => preparation_error = Some(format!("{} must be a registered Scarlett step.", step.class)),
             }
         }

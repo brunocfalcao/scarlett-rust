@@ -1,7 +1,8 @@
 //! Scarlett: a durable workflow engine for Laravel for Rust.
 //!
-//! Workflows are staged graphs of steps stored in PostgreSQL and moved forward by plain queue jobs.
-//! See the README for a tour and PARITY.md for how each part maps to PHP Scarlett.
+//! Workflows are staged graphs of steps stored in PostgreSQL, MySQL/MariaDB, or SQLite and moved
+//! forward by plain queue jobs. See the README and `docs/` for a tour and PARITY.md for how each
+//! part maps to PHP Scarlett.
 
 mod admission;
 pub mod clock;
@@ -45,7 +46,9 @@ pub use crate::config::{ExecutionOptions, ExecutionSnapshot, RetrySettings, Scar
 pub use crate::definition::{Input, MAX_KEY_LENGTH, Node, Subject, SubjectSlot, Workflow};
 pub use crate::delivery::{Dispatch, QueueTransport, Transport};
 pub use crate::error::MAX_JSON_DEPTH;
-pub use crate::error::{InvalidArgument, LogicError, RecordNotFound, Throttled, TransitionNotAllowed, describe};
+pub use crate::error::{
+    InvalidArgument, LogicError, RecordNotFound, StepPanicked, Throttled, TransitionNotAllowed, describe,
+};
 pub use crate::history::DEFAULT_BATCH_SIZE;
 pub use crate::jobs::{ExecuteFailure, ExecuteStep};
 pub use crate::lock::{StepLock, WhenBusy, exclusively};
@@ -71,6 +74,7 @@ type DaemonTick = Arc<dyn Fn(u64) -> BoxFuture<'static, ()> + Send + Sync>;
 struct Inner {
     config: ScarlettConfig,
     steps: HashMap<&'static str, StepType>,
+    duplicate_steps: Vec<&'static str>,
     retry_policy: Arc<dyn RetryPolicy>,
     input_exception_handler: Arc<dyn ExceptionHandler>,
     transport: Arc<dyn Transport>,
@@ -88,6 +92,7 @@ struct Inner {
 pub struct ScarlettServiceProvider {
     config: ScarlettConfig,
     steps: HashMap<&'static str, StepType>,
+    duplicate_steps: Vec<&'static str>,
     retry_policy: Arc<dyn RetryPolicy>,
     input_exception_handler: Arc<dyn ExceptionHandler>,
     transport: Arc<dyn Transport>,
@@ -106,6 +111,7 @@ impl ScarlettServiceProvider {
         Self {
             config: ScarlettConfig::default(),
             steps: HashMap::new(),
+            duplicate_steps: Vec::new(),
             retry_policy: Arc::new(BudgetRetryPolicy),
             input_exception_handler: Arc::new(InputExceptionHandler::new()),
             transport: Arc::new(QueueTransport),
@@ -131,9 +137,17 @@ impl ScarlettServiceProvider {
         self
     }
 
-    /// Make a step type known to the engine under its `NAME`.
+    /// Make a step type known to the engine under its `NAME`. Registering two different Rust types
+    /// under the same `NAME` is rejected when the engine validates its configuration.
     pub fn step<S: Step>(mut self) -> Self {
-        self.steps.insert(S::NAME, StepType::of::<S>());
+        let step_type = StepType::of::<S>();
+        if let Some(existing) = self.steps.get(S::NAME)
+            && existing.type_id != step_type.type_id
+            && !self.duplicate_steps.contains(&S::NAME)
+        {
+            self.duplicate_steps.push(S::NAME);
+        }
+        self.steps.insert(S::NAME, step_type);
         self
     }
 
@@ -167,6 +181,7 @@ impl ScarlettServiceProvider {
             inner: Arc::new(Inner {
                 config: self.config.clone(),
                 steps: self.steps.clone(),
+                duplicate_steps: self.duplicate_steps.clone(),
                 retry_policy: Arc::clone(&self.retry_policy),
                 input_exception_handler: Arc::clone(&self.input_exception_handler),
                 transport: Arc::clone(&self.transport),
@@ -230,6 +245,16 @@ impl Scarlett {
         &self.inner.config
     }
 
+    pub(crate) fn validate(&self) -> laravel::Result<()> {
+        if let Some(name) = self.inner.duplicate_steps.first() {
+            return Err(error::invalid(format!(
+                "Duplicate Scarlett step registration for name `{name}`."
+            )));
+        }
+
+        self.inner.config.validate()
+    }
+
     pub fn step_type(&self, name: &str) -> Option<&StepType> {
         self.inner.steps.get(name)
     }
@@ -263,7 +288,7 @@ impl Scarlett {
     where
         F: AsyncFnOnce() -> laravel::Result<T> + Clone,
     {
-        self.config().validate()?;
+        self.validate()?;
 
         laravel::db::transaction_with_attempts(self.config().attempts(), async move |_tx| {
             admission::lock_shared().await?;
@@ -439,12 +464,12 @@ impl Scarlett {
 
     /// Run one attempt of a step, as the queue job does.
     pub async fn run_step(&self, step_id: Uuid, attempt: Uuid) -> laravel::Result<()> {
-        runner::run(self, step_id, attempt).await
+        Box::pin(runner::run(self, step_id, attempt)).await
     }
 
     /// Run one attempt of a failure hook, as the queue job does.
     pub async fn run_failure(&self, failure_id: Uuid, attempt: Uuid) -> laravel::Result<()> {
-        failures::run(self, failure_id, attempt).await
+        Box::pin(failures::run(self, failure_id, attempt)).await
     }
 
     /// Take a queued, due failure hook attempt and start its lease.

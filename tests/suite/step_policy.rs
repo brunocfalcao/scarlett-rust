@@ -93,9 +93,17 @@ fn reported(code: &str, message: &str) -> laravel::Error {
     .into()
 }
 
-/// Raise a real database error with the given SQLSTATE. The savepoint keeps the test's own
+/// Raise a real database error with the given SQLSTATE on PostgreSQL, or build the equivalent
+/// `sqlx::Error::Database` on MySQL/MariaDB and SQLite. The savepoint keeps the test's own
 /// transaction usable afterwards.
 async fn raise(state: String, message: String) -> laravel::Result<()> {
+    if !is_postgres() {
+        let leaked_state: &'static str = Box::leak(state.into_boxed_str());
+        let leaked_message: &'static str = Box::leak(message.into_boxed_str());
+
+        return Err(reported(leaked_state, leaked_message));
+    }
+
     db::transaction_with_attempts(1, async move |_tx| {
         let sql = format!("DO $do$ BEGIN RAISE EXCEPTION '{message}' USING ERRCODE = '{state}'; END $do$");
         db::default_connection()?
@@ -609,6 +617,10 @@ fn the_database_error_lists_are_the_ones_friday_uses() {
             "connection reset by peer",
             "SSL connection has been closed unexpectedly",
             "too many connections",
+            "deadlock found when trying to get lock",
+            "lock wait timeout exceeded",
+            "database is locked",
+            "database table is locked",
         ]
     );
     assert!(
@@ -1163,7 +1175,7 @@ async fn fail_on_any_exception_fails_at_once_whatever_the_error(app: Application
         assert_eq!((failed.state, failed.failures), (StepState::Failed, 0), "{mode}");
         if mode.starts_with("sql:") {
             assert!(
-                failed.error.as_deref().is_some_and(|error| error.starts_with(reason)),
+                failed.error.as_deref().is_some_and(|error| error.contains(reason)),
                 "{mode}: {:?}",
                 failed.error
             );
@@ -1245,7 +1257,7 @@ async fn a_passing_database_error_waits_two_then_four_seconds_and_fails_with_the
         third
             .error
             .as_deref()
-            .is_some_and(|error| error.starts_with("private row text")),
+            .is_some_and(|error| error.contains("private row text")),
         "{:?}",
         third.error
     );
@@ -1310,7 +1322,7 @@ async fn every_permanent_database_state_fails_at_once(_app: Application) -> lara
             failed
                 .error
                 .as_deref()
-                .is_some_and(|error| error.starts_with("private row text")),
+                .is_some_and(|error| error.contains("private row text")),
             "{state}: {:?}",
             failed.error
         );

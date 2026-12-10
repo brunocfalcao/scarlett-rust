@@ -180,6 +180,12 @@ async fn rejects_json_boolean_subtotals_while_accepting_integer_values(app: Appl
         .json(json!({ "subtotal": "1" }))
         .await
         .assert_status(202);
+    let trimmed = admitted(&app, json!(" 10 ")).await;
+    app.get(format!("/examples/{trimmed}"))
+        .await
+        .assert_ok()
+        .assert_json_path("status", "completed")
+        .assert_json_path("steps.3.result.subtotal", 10);
     app.post("/examples")
         .json(json!({ "subtotal": 1.5 }))
         .await

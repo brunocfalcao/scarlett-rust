@@ -2,22 +2,39 @@
 
 Scarlett is a durable workflow engine for [Laravel for Rust](https://crates.io/crates/laravel-rust). It is a port of the PHP package `brunocfalcao/scarlett`.
 
-A workflow is a staged graph of steps stored in PostgreSQL. Plain queue jobs move it forward. Every step runs under a lease, so work lost with its worker is found and run again. A step can retry, wait, skip, stop, fail, hand off to children it discovers while running, be rescued by another step, and run a failure hook that is itself durable work.
+A workflow is a staged graph of steps stored in PostgreSQL, MySQL/MariaDB, or SQLite. Plain queue jobs move it forward. Every step runs under a lease, so work lost with its worker is found and run again. A step can retry, wait, skip, stop, fail, hand off to children it discovers while running, be rescued by another step, and run a failure hook that is itself durable work.
 
 Scarlett uses the framework's queue, database, cache, scheduler, console and clock. It does not use the framework's workflow module.
+
+## Documentation
+
+- [Usage guide](docs/guide.md) — steps, workflows, rescues, failure hooks, slots, rate limits, `Work`, `StepPolicy`, `StepLock`, commands
+- [Architecture](docs/architecture.md) — 9-table schema, lock ordering, lifecycle, outbox and recovery
+- [Database support](docs/databases.md) — PostgreSQL, MySQL/MariaDB, and SQLite Cargo features, collation and WAL guidance
+- [PHP parity map](PARITY.md) — source mapping and test-by-test parity with `brunocfalcao/scarlett`
 
 ## Requirements
 
 - Rust 1.99 or newer, `laravel-rust` 0.2
-- PostgreSQL
+- PostgreSQL, MySQL 8.0+ / MariaDB 11.4.6+, or SQLite 3
 
 ## Install
 
-The crate is not published yet. Depend on it by path or by git:
+The crate is not published yet. Depend on it by path or by git. PostgreSQL is enabled by default; enable `mysql` and/or `sqlite` through Cargo features:
 
 ```toml
 [dependencies]
+# PostgreSQL (default)
 scarlett = { git = "https://github.com/brunocfalcao/scarlett-rust" }
+
+# MySQL / MariaDB only
+# scarlett = { git = "https://github.com/brunocfalcao/scarlett-rust", default-features = false, features = ["mysql"] }
+
+# SQLite only
+# scarlett = { git = "https://github.com/brunocfalcao/scarlett-rust", default-features = false, features = ["sqlite"] }
+
+# All three engines
+# scarlett = { git = "https://github.com/brunocfalcao/scarlett-rust", features = ["postgres", "mysql", "sqlite"] }
 ```
 
 ## Define a step
@@ -195,6 +212,10 @@ The step itself owns the lock, so the same step takes it back after a lost worke
 
 ## Tests
 
-The tests need a local PostgreSQL and, for the Redis queue tests, a local Redis. Set `DATABASE_URL` in `.cargo/config.local.toml` and run `cargo test`.
+Run the suite against PostgreSQL, MySQL/MariaDB, or SQLite by setting `DATABASE_URL` (for example in `.cargo/config.local.toml`) and running `cargo test --all-features --test suite`. The Redis collision and soak tests additionally use a local Redis instance (`REDIS_URL`).
 
-See PARITY.md for what is ported, what is not, and how every PHP test maps to a Rust test.
+See [docs/databases.md](docs/databases.md) for engine-specific notes and [PARITY.md](PARITY.md) for what is ported, what is not, and how every PHP test maps to a Rust test.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
