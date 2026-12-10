@@ -1,0 +1,5 @@
+# Tests need PostgreSQL. Set DATABASE_URL in .cargo/config.local.toml (git-ignored), for example:
+#
+#   [env]
+#   DATABASE_URL = "postgres://user@127.0.0.1/scarlett_rust"
+include = [{ path = "config.local.toml", optional = true }]
