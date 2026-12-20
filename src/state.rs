@@ -1,4 +1,4 @@
-use laravel::db::{AnyRow, Decode};
+use laravel::db::{Decode, Row};
 
 macro_rules! stored_enum {
     ($(#[$meta:meta])* $name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
@@ -32,7 +32,7 @@ macro_rules! stored_enum {
         }
 
         impl Decode for $name {
-            fn decode(row: &AnyRow, index: usize) -> laravel::Result<Self> {
+            fn decode(row: &Row, index: usize) -> laravel::Result<Self> {
                 let value = String::decode(row, index)?;
 
                 Self::parse(&value).ok_or_else(|| {

@@ -1,6 +1,6 @@
-use laravel::db::{AnyTransaction, Driver};
+use laravel::db::{Driver, Transaction};
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let mysql_family = matches!(tx.driver(), Driver::MySql | Driver::MariaDb);
 
     tx.schema()

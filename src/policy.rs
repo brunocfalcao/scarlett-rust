@@ -1,12 +1,10 @@
 //! Opt-in step settings: one constant on a step type gives it a retry budget, a doubling backoff,
 //! a time limit with a matching lease, and a rule for each kind of error.
 
-#[cfg(feature = "sqlite")]
-use laravel::db::sqlx::error::DatabaseError;
-use laravel::db::sqlx::{self, error::ErrorKind};
+use laravel::db::{DatabaseError, ErrorKind};
 
 use crate::config::ExecutionOptions;
-use crate::error::{Throttled, find_sqlx_error};
+use crate::error::{Throttled, find_database_error};
 use crate::step::Failure;
 
 /// The reason saved on a step that was failed because it ran past its time limit.
@@ -211,22 +209,23 @@ pub fn passing_database_delay(failures: i64) -> u64 {
     u64::try_from(5.min(2 * doubled(failures.clamp(0, 3)))).unwrap_or(5)
 }
 
-fn sql_state(database: &sqlx::Error) -> Option<String> {
-    database
-        .as_database_error()
-        .and_then(|error| error.code().map(|code| code.into_owned()))
+fn sql_state(database: &DatabaseError) -> Option<String> {
+    match database {
+        DatabaseError::Database(error) => error.code.clone(),
+        _ => None,
+    }
 }
 
 /// A database error that passes on its own across PostgreSQL, MySQL/MariaDB and SQLite: deadlocks,
 /// serialization conflicts, lock timeouts, lost connections and server restarts.
 pub fn is_passing_database_error(error: &laravel::Error) -> bool {
-    let Some(database) = find_sqlx_error(error) else {
+    let Some(database) = find_database_error(error) else {
         return false;
     };
     if laravel::db::is_lost_connection(error) {
         return true;
     }
-    if let sqlx::Error::Io(io) = database
+    if let DatabaseError::Io(io) = database
         && matches!(
             io.kind(),
             std::io::ErrorKind::UnexpectedEof
@@ -238,16 +237,23 @@ pub fn is_passing_database_error(error: &laravel::Error) -> bool {
     {
         return true;
     }
-    #[cfg(feature = "sqlite")]
-    if let Some(sqlite) = database
-        .as_database_error()
-        .and_then(|err| err.try_downcast_ref::<sqlx::sqlite::SqliteError>())
-        && sqlite
-            .code()
-            .and_then(|code| code.parse::<u32>().ok())
-            .is_some_and(|numeric| matches!(numeric & 0xff, 5 | 6))
-    {
-        return true;
+    if let DatabaseError::Database(server) = database {
+        if matches!(
+            server.kind,
+            ErrorKind::Deadlock
+                | ErrorKind::SerializationFailure
+                | ErrorKind::Busy
+                | ErrorKind::Locked
+                | ErrorKind::LostConnection
+        ) {
+            return true;
+        }
+        #[cfg(feature = "mysql")]
+        if let Some(errno) = server.mysql_errno
+            && matches!(errno, 1020 | 1040 | 1205 | 1213 | 4031)
+        {
+            return true;
+        }
     }
     if let Some(code) = sql_state(database) {
         if RETRYABLE_SQL_STATES.contains(&code.as_str())
@@ -266,14 +272,6 @@ pub fn is_passing_database_error(error: &laravel::Error) -> bool {
             return true;
         }
     }
-    #[cfg(feature = "mysql")]
-    if let Some(mysql) = database
-        .as_database_error()
-        .and_then(|err| err.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
-        && matches!(mysql.number(), 1020 | 1040 | 1205 | 1213 | 4031)
-    {
-        return true;
-    }
 
     let message = database.to_string().to_lowercase();
 
@@ -284,12 +282,12 @@ pub fn is_passing_database_error(error: &laravel::Error) -> bool {
 
 /// A database error no retry can fix across PostgreSQL, MySQL/MariaDB and SQLite.
 pub fn is_permanent_database_error(error: &laravel::Error) -> bool {
-    let Some(database) = find_sqlx_error(error) else {
+    let Some(database) = find_database_error(error) else {
         return false;
     };
-    if let Some(db_error) = database.as_database_error()
+    if let DatabaseError::Database(db_error) = database
         && matches!(
-            db_error.kind(),
+            db_error.kind,
             ErrorKind::UniqueViolation
                 | ErrorKind::ForeignKeyViolation
                 | ErrorKind::NotNullViolation

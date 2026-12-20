@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use laravel::db::sqlx;
+use laravel::db::DatabaseError;
 
 /// A rule of the engine was broken by the caller: a malformed workflow, an invalid option, a rejected
 /// child plan. Its message is the contract, as it is in PHP Scarlett's `InvalidArgumentException`.
@@ -111,14 +111,14 @@ pub(crate) fn logic(message: impl Into<String>) -> laravel::Error {
     LogicError(message.into()).into()
 }
 
-/// Locate a `sqlx::Error` anywhere in the error chain, including wrapped errors.
-pub(crate) fn find_sqlx_error(error: &laravel::Error) -> Option<&sqlx::Error> {
-    error.chain().find_map(|cause| cause.downcast_ref::<sqlx::Error>())
+/// Locate a `DatabaseError` anywhere in the error chain, including wrapped errors.
+pub(crate) fn find_database_error(error: &laravel::Error) -> Option<&DatabaseError> {
+    error.chain().find_map(|cause| cause.downcast_ref::<DatabaseError>())
 }
 
 pub(crate) fn sqlstate(error: &laravel::Error) -> Option<String> {
-    match find_sqlx_error(error) {
-        Some(sqlx::Error::Database(database)) => database.code().map(|code| code.into_owned()),
+    match find_database_error(error) {
+        Some(DatabaseError::Database(database)) => database.code.clone(),
         _ => None,
     }
 }
@@ -126,7 +126,7 @@ pub(crate) fn sqlstate(error: &laravel::Error) -> Option<String> {
 /// The text stored on a step for an error. Database errors keep only their SQLSTATE, because their
 /// messages can carry row data; the full error goes to the application log.
 pub fn describe(error: &laravel::Error) -> String {
-    if find_sqlx_error(error).is_none() {
+    if find_database_error(error).is_none() {
         return error.to_string();
     }
 
