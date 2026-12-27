@@ -23,7 +23,7 @@ name = "scarlett"
 [dependencies]
 async-trait = "0.1"
 futures-util = "0.3"
-laravel-rust = { version = "0.5", default-features = false, features = ["database"] }
+laravel-rust = { version = "0.7", default-features = false, features = ["database"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -33,5 +33,5 @@ tracing = "0.1"
 
 [dev-dependencies]
 # The test suites exercise PostgreSQL, MySQL/MariaDB, SQLite and Redis.
-laravel-rust = { version = "0.5", default-features = false, features = ["database-postgres", "database-mysql", "database-sqlite", "redis"] }
+laravel-rust = { version = "0.7", default-features = false, features = ["database-postgres", "database-mysql", "database-sqlite", "redis"] }
 tokio = { version = "1", features = ["time", "sync", "rt-multi-thread", "macros"] }
